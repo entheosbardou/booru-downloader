@@ -19,6 +19,7 @@ _TERM_CACHE = OrderedDict()
 _TERM_CACHE_LOCK = threading.Lock()
 TERM_CACHE_SIZE = 64
 PLAN_LIMIT_MS = 7000
+POSTING_ESTIMATE_LIMIT_MS = 2000
 
 
 class PlanningTimeout(Exception):
@@ -28,9 +29,9 @@ class PlanningTimeout(Exception):
 class PlanningReads:
     """Share a deadline across the read-only statements used to choose a plan."""
 
-    def __init__(self, db):
+    def __init__(self, db, time_limit_ms=None):
         self.db = db
-        self.deadline = time.monotonic() + PLAN_LIMIT_MS / 1000
+        self.deadline = time.monotonic() + (PLAN_LIMIT_MS if time_limit_ms is None else time_limit_ms) / 1000
 
     def execute(self, sql, params=()):
         from pymysql.err import OperationalError
@@ -154,7 +155,7 @@ def posting_count(db, term_ids, cap):
                       ','.join('?' for _ in term_ids)+') LIMIT '+str(int(cap)+1)+') AS bounded', term_ids).fetchone()[0]
 
 
-def filter_query(db, search_ids, text, *, scoped_page=None):
+def filter_query(db, search_ids, text, *, scoped_page=None, wait_for_result=False):
     """Rows of result_order matching the filter, planned so no step scales with the whole library.
 
     Resolve each filter word to the tag ids containing it, then walk whichever is smaller: the tag's
@@ -180,7 +181,7 @@ def filter_query(db, search_ids, text, *, scoped_page=None):
     if not words:
         return direct()
     mysql = getattr(db, 'is_mysql', False)
-    planner = PlanningReads(db) if mysql else db
+    planner = PlanningReads(db) if mysql and not wait_for_result else db
     revision = status(planner).get('updated') if mysql else None
     terms = []
     for word in words:
@@ -192,6 +193,9 @@ def filter_query(db, search_ids, text, *, scoped_page=None):
         terms.append(ids)
     if not terms:
         return direct()
+    if mysql and wait_for_result:
+        # This estimate only chooses the SQL shape. Keep it cheap even for a long search.
+        planner = PlanningReads(db, POSTING_ESTIMATE_LIMIT_MS)
     cap = POSTING_CAP
     try:
         cap = min(scope_size(planner, search_ids) or POSTING_CAP, POSTING_CAP)

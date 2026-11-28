@@ -19,12 +19,12 @@ function showTotal(data){
  $('page-label').textContent=`Page ${page} of ${totalPages.toLocaleString()}`;$('page-number').max=totalPages;
  $('next').disabled=page>=totalPages;
 }
-async function loadTotal({base,query,key,signal,superseded}){
+async function loadTotal({base,query,key,signal,superseded,timeout}){
  let data=totalCache.key===key?totalCache.data:null;
  if(!data){
   totalRequestSignal=signal;
   $('browse-total').textContent='Counting matching results…';
-  try{data=await api(`${base}/count?${query}`,undefined,{signal,timeout:120000})}
+  try{data=await api(`${base}/count?${query}`,undefined,{signal,timeout})}
   catch(e){if(signal.aborted||superseded())return;$('browse-total').textContent='Total unavailable. Results above are still usable.';return}
   finally{if(totalRequestSignal===signal)totalRequestSignal=null}
   if(superseded())return;
@@ -45,19 +45,20 @@ async function loadPosts({scrollTop=false}={}){
  const controller=postsController=new AbortController();
  const revision=browseRevision();
  const superseded=()=>requestId!==postsRequest||sid!==active||size!==perPage||sort!==resultSort||filterValue!==$('filter').value||!hasSearch(sid);
- const base=activePath(sid)+'/posts',query=`per_page=${size}&filter=${encodeURIComponent(term)}`;
+ const tagFilter=term&&!/^(id|job):/i.test(term);
+ const base=activePath(sid)+'/posts';
+ const query=`per_page=${size}&filter=${encodeURIComponent(term)}${tagFilter?'&keepalive=1':''}`;
  let offset=0,failed=false;
  const loaded=new Map();pageLoading=true;$('page-loading').textContent='Loading results…';setBusyControls();
  totalKnown=false;
  $('browse-total').textContent='';
  $('page-number').max='';
  const totalKey=[sid,query,revision].join('|');
- const fetchTotal=()=>loadTotal({base,query,key:totalKey,signal:controller.signal,superseded});
- const tagFilter=term&&!/^(id|job):/i.test(term);
+ const fetchTotal=()=>loadTotal({base,query,key:totalKey,signal:controller.signal,superseded,timeout:tagFilter?null:120000});
  if(!tagFilter)fetchTotal().catch(()=>{});
  try{
   do{
-   const data=await api(`${base}/page?page=${page}&${query}&sort=${encodeURIComponent(sort)}&chunk_size=${term?size:Math.min(size,48)}&chunk_offset=${offset}`,undefined,{signal:controller.signal});
+   const data=await api(`${base}/page?page=${page}&${query}&sort=${encodeURIComponent(sort)}&chunk_size=${term?size:Math.min(size,48)}&chunk_offset=${offset}`,undefined,{signal:controller.signal,timeout:tagFilter?null:undefined});
    if(superseded())return;
    renderKey=revision;
    for(const post of data.posts)loaded.set(post.record_id,post);

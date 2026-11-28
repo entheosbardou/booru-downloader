@@ -321,6 +321,23 @@ class BrowseFilterTests(BrowseTests):
                 self.assertEqual([p['record_id'] for p in result['posts']],[2])
                 self.assertTrue(result['has_next'])
 
+    def test_saved_tag_page_and_count_have_no_final_statement_deadline(self):
+        statements=[]
+        self.db.set_trace_callback(statements.append)
+        self.endpoint('/page',filter='blue_hair',per_page=48)
+        page_reads=[sql for sql in statements if 'WITH page AS' in sql]
+        self.assertEqual(len(page_reads),2)
+        self.assertIn('MAX_EXECUTION_TIME(2500)',page_reads[0])
+        self.assertNotIn('MAX_EXECUTION_TIME',page_reads[1])
+        statements.clear()
+        self.assertEqual(self.endpoint('/count',filter='blue_hair')['total'],2)
+        final_count=next(sql for sql in statements if 'AS filtered' in sql)
+        self.assertNotIn('MAX_EXECUTION_TIME',final_count)
+        statements.clear()
+        self.db.execute('CREATE TEMP VIEW posts AS SELECT id,remote_id FROM post_records')
+        self.endpoint('/page',filter='id:100')
+        self.assertTrue(any('MAX_EXECUTION_TIME(20000)' in sql for sql in statements))
+
     def test_tag_expansion_cache_respects_index_revision(self):
         ti=self.module.tag_index
         with patch.object(ti,'_TERM_CACHE',ti.OrderedDict()), \

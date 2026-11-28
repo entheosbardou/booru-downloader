@@ -1,5 +1,12 @@
 # Project status
 
+## Saved-tag requests wait for completion (November 28, 2026)
+
+- The saved-tag page and count endpoints wait for tag expansion and the full MySQL read without a query or database socket deadline. The optional posting estimate and quick first-page probe still have short budgets and fall back when those expire. Page results render before the exact count starts. Explicit navigation can still cancel the browser's wait.
+- The browser allows these responses to finish without its usual timer. They send whitespace while waiting so the Apache reverse proxy receives data before its 120-second idle cutoff. The response ends with the normal JSON payload or a server error. The app limits concurrent streaming reads to four.
+- Python compilation, 32 unit tests, JavaScript syntax and behavior checks, Compose validation, and a clean Docker build passed. An isolated MySQL 8.0.46 and Apache test delayed both lookup requests by eight seconds. The page and the exact count returned correct JSON through a proxy configured with a two-second idle timeout. Apache cut off the silent control at that timeout.
+- The image on linux-docker is booru-downloader:saved-tag-wait (sha256:c8350b23b5df3d35b45621f817b9cfee2d236c357246befe5790c14863315a4a). Production was verified on revision 41a0b65. This build is pending deployment.
+
 ## Saved-search refresh isolation (November 28, 2026)
 
 - Library refreshes continue updating sidebar and crawl status while a saved-results page or its exact count is pending. The results grid waits for those requests to settle before reloading for a library change. Queueing a download updates the visible card status without restarting the result query. Explicit navigation can still replace the current request.

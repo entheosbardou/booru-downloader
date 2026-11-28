@@ -80,10 +80,10 @@ def search_folder(sid, tags):
 
 
 @contextmanager
-def database():
+def database(*,wait_for_reads=False):
     if not MYSQL_ENABLED:raise RuntimeError('MYSQL_HOST is required for the relational application')
     from mysql_store import connect
-    db = connect()
+    db = connect(read_timeout=None) if wait_for_reads else connect()
     try:
         with db:
             yield db
@@ -222,7 +222,8 @@ def positive(value, maximum):
 
 @app.before_request
 def same_origin():
-    if request.view_args and 'sid' in request.view_args and request.endpoint != 'restore_search':
+    if (request.view_args and 'sid' in request.view_args
+            and request.endpoint not in {'restore_search', 'posts_page', 'posts_count'}):
         with database() as db:
             if not db.execute('SELECT 1 FROM searches WHERE id=? AND deleted_at IS NULL', (request.view_args['sid'],)).fetchone():
                 abort(404)
@@ -1483,7 +1484,8 @@ register_media_routes(app, database=database, get_source=get_source,
                       read_setting=read_setting, refresh_expiring_media=refresh_expiring_media)
 from browse_api import register_browse_routes
 register_browse_routes(app, database=database, scoped_searches=scoped_searches,
-                       get_source=display_source, positive=positive)
+                       get_source=display_source, positive=positive,
+                       tag_database=lambda:database(wait_for_reads=True))
 from state_api import register_state_routes
 register_state_routes(app, database=database, source_client=source_client,
                       search_display_name=search_display_name, read_setting=read_setting,

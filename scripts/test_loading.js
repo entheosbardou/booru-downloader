@@ -45,6 +45,23 @@ async function testRequestBodyTimeout(){
  rt.run(source('api.js'));const result=rt.run("api('/library',undefined,{timeout:50})");
  const check=assert.rejects(result,/timed out/);await flush();await rt.tick(50);await check;
 }
+async function testLongSearchResponseHasNoBrowserDeadline(){
+ let finish,signal;
+ const rt=runtime({fetch:async(url,options)=>{
+  signal=options.signal;
+  return {ok:true,json:()=>new Promise(resolve=>{finish=resolve})};
+ }});
+ rt.run(source('api.js'));
+ const result=rt.run("api('/searches/7/posts/page?filter=tag&keepalive=1',undefined,{timeout:null})");
+ await flush();
+ await rt.tick(300000);
+ assert.equal(signal.aborted,false);
+ finish({posts:[{record_id:7}]});
+ assert.equal((await result).posts[0].record_id,7);
+ const failure=runtime({fetch:async()=>({ok:true,headers:{get:()=> '1'},json:async()=>({error:'Search failed'})})});
+ failure.run(source('api.js'));
+ await assert.rejects(failure.run("api('/searches/7/posts/page',undefined,{timeout:null})"),/Search failed/);
+}
 function browseRuntime(handlers){
  const nodes=new Map();const node=id=>{if(!nodes.has(id))nodes.set(id,{value:'',textContent:'',disabled:false,max:0,classList:{contains:()=>false,toggle(){},remove(){}}});return nodes.get(id)};
  const rt=runtime({$:node,active:7,postsRequest:0,perPage:48,resultSort:'post_newest',page:1,selected:new Set(),
@@ -96,8 +113,12 @@ async function testSectionsLoadIndependently(){
 async function testTagCountAfterRender(){
  const calls=[];
  let resolvePage,resolveCount;
- const rt=browseRuntime(url=>{
+ const rt=browseRuntime((url,body,options)=>{
   calls.push(url);
+  if(url.includes('/posts/count')||url.includes('/posts/page')){
+   assert.equal(options.timeout,null);
+   assert.ok(url.includes('keepalive=1'));
+  }
   if(url.includes('/posts/count')){
    assert.equal(rt.context.current[0]?.record_id,7,'cards must be rendered before counting');
    assert.ok(calls.includes('render'));
@@ -175,6 +196,7 @@ async function testLibraryRefreshPreservesSearchAndCount(){
 }
 (async()=>{
  await testCooldown();await testDetachedImage();await testRequestBodyTimeout();await testStalePageCancellation();await testSectionsLoadIndependently();
+ await testLongSearchResponseHasNoBrowserDeadline();
  await testTagCountAfterRender();
  await testFailedPageWaitsForManualRetry();
  await testLibraryRefreshPreservesSearchAndCount();

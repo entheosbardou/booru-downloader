@@ -1,6 +1,7 @@
 """Paged saved results and visible download status, independent of Activity."""
 import re
-from flask import jsonify, request
+from concurrent.futures import ThreadPoolExecutor, wait
+from flask import Response, jsonify, request
 from relational import post_value
 import tag_index
 
@@ -9,6 +10,8 @@ SORT_FIELDS = {'post_newest':'post_sort','post_oldest':'post_sort','added_newest
 MAX_SCOPED_WINDOW = 500
 MAX_WINDOW_PARAMS = 10000
 PREFIX_LIMIT_MS = 2500
+SEARCH_HEARTBEAT_SECONDS = 10
+_SEARCH_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix='saved-tag-read')
 
 
 def site_windows(ids, sort, size, join='', predicate='', args=(), *, mysql=False):
@@ -39,9 +42,7 @@ def fast_page_query(ids, sort, limit, offset):
     return sql, [*params,limit,offset]
 
 
-# MySQL stops a filtered read on its own shortly before the browser gives up on it, so a request the
-# browser abandoned (new keystroke, page change, timeout) cannot keep running and starve other work.
-# The hint is a comment to servers that do not understand it.
+# Statement deadlines for the synchronous API and non-tag lookups.
 PAGE_LIMIT_MS = 20000
 COUNT_LIMIT_MS = 100000
 
@@ -65,7 +66,32 @@ def browse_args(positive):
                 direction='ASC' if sort in ('post_oldest','added_oldest') else 'DESC')
 
 
-def build_filter(db, ids, term, *, scoped_page=None):
+def is_saved_tag_filter(term):
+    return bool(term) and not term.casefold().startswith(('id:', 'job:'))
+
+
+def search_response(app, operation, keepalive):
+    if not keepalive:
+        return jsonify(operation())
+
+    def generate():
+        future = _SEARCH_WORKERS.submit(operation)
+        try:
+            # Whitespace keeps the proxy connection open and leaves one valid JSON document.
+            while not wait((future,), timeout=SEARCH_HEARTBEAT_SECONDS).done:
+                yield b' ' * 4096 + b'\n'
+            yield app.json.dumps(future.result())
+        except Exception:
+            app.logger.exception('Saved-tag search failed')
+            yield app.json.dumps({'error': 'The saved-tag search failed on the server.'})
+        finally:
+            future.cancel()
+
+    return Response(generate(), mimetype='application/x-ndjson',
+                    headers={'Cache-Control':'no-store, no-transform', 'X-Saved-Tag-Stream':'1'})
+
+
+def build_filter(db, ids, term, *, scoped_page=None, wait_for_result=False):
     """SQL for the result_order rows a saved-result filter keeps; (None, None, None) when unfiltered."""
     if not term:
         return None, None, None
@@ -85,7 +111,7 @@ def build_filter(db, ids, term, *, scoped_page=None):
         if job and job['download_post_id']:
             return 'SELECT * FROM result_order WHERE search_id=? AND post_id=?', [job['search_id'],job['download_post_id']], job
         return 'SELECT * FROM result_order WHERE 1=0', [], job
-    sql, params = tag_index.filter_query(db,ids,term,scoped_page=scoped_page)
+    sql, params = tag_index.filter_query(db,ids,term,scoped_page=scoped_page,wait_for_result=wait_for_result)
     return sql, params, None
 
 
@@ -101,14 +127,14 @@ def fetch_page(db, *, ids, args, filtered_sql, filtered_params, limit, offset, w
         extra_select = ',page.total_rows' if with_total else ''
         page_sql = f"SELECT post_id,search_id,added_key,{field} AS sort_value{counted} FROM ({filtered_sql}) AS filtered ORDER BY sort_value {direction},post_id {direction},added_key {direction} LIMIT ? OFFSET ?"
         page_params = [*filtered_params,limit,offset]
-    limit_hint = f'/*+ MAX_EXECUTION_TIME({time_limit_ms}) */ ' if filtered_sql is not None else ''
+    limit_hint = f'/*+ MAX_EXECUTION_TIME({time_limit_ms}) */ ' if filtered_sql is not None and time_limit_ms is not None else ''
     return db.execute(f"""WITH page AS ({page_sql})
       SELECT {limit_hint}p.*,p.id AS record_id,page.search_id{extra_select}{STATUS_COLUMNS if with_status else ''}
       FROM page JOIN post_records p ON p.id=page.post_id
       ORDER BY page.sort_value {direction},page.post_id {direction},page.added_key {direction}""",page_params).fetchall()
 
 
-def fetch_results_page(db, ids, args, limit, offset):
+def fetch_results_page(db, ids, args, limit, offset, *, wait_for_result=False):
     sort = args['sort']
     mysql = getattr(db, 'is_mysql', False)
     window = limit + offset
@@ -131,9 +157,10 @@ def fetch_results_page(db, ids, args, limit, offset):
         return None
 
     filtered_sql, filtered_params, job = build_filter(
-        db, ids, args['term'], scoped_page=scoped_page if window <= MAX_SCOPED_WINDOW else None)
+        db, ids, args['term'], scoped_page=scoped_page if window <= MAX_SCOPED_WINDOW else None,
+        wait_for_result=wait_for_result)
     read_args = dict(ids=ids,args=args,limit=limit,offset=offset,with_status=False)
-    remaining_ms = PAGE_LIMIT_MS
+    remaining_ms = None if wait_for_result else PAGE_LIMIT_MS
     if prefix is not None:
         prefix_sql, prefix_params = prefix
         try:
@@ -149,7 +176,8 @@ def fetch_results_page(db, ids, args, limit, offset):
             from pymysql.err import OperationalError
             if not isinstance(exc, OperationalError) or exc.args[0] != 3024:
                 raise
-        remaining_ms -= PREFIX_LIMIT_MS
+        if remaining_ms is not None:
+            remaining_ms -= PREFIX_LIMIT_MS
     rows = fetch_page(db,filtered_sql=filtered_sql,filtered_params=filtered_params,
                       time_limit_ms=remaining_ms,**read_args)
     return rows, job
@@ -172,7 +200,9 @@ def build_posts(db, rows, get_source, with_status):
     return result
 
 
-def register_browse_routes(app, *, database, scoped_searches, get_source, positive):
+def register_browse_routes(app, *, database, scoped_searches, get_source, positive, tag_database=None):
+    tag_database = tag_database or database
+
     @app.get('/api/collections/<int:gid>/posts/page')
     @app.get('/api/searches/<int:sid>/posts/page')
     def posts_page(sid=None, gid=None):
@@ -180,15 +210,20 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
         args = browse_args(positive)
         limit = min(args['chunk_size'],args['per_page']-args['chunk_offset'])
         offset = (args['page']-1)*args['per_page']+args['chunk_offset']
-        with database() as db:
-            ids = [row['id'] for row in scoped_searches(db,sid,gid)]
-            # One extra row says whether anything follows without counting the whole result set.
-            rows, lookup_job = fetch_results_page(db,ids,args,limit+1,offset)
-            more = len(rows) > limit
-            posts = build_posts(db,rows[:limit],get_source,False)
-        last_chunk = args['chunk_offset']+limit >= args['per_page']
-        return jsonify(posts=posts,page=args['page'],per_page=args['per_page'],job=dict(lookup_job) if lookup_job else None,
-                       more_on_page=more and not last_chunk,has_next=more and last_chunk)
+        wait_for_result = is_saved_tag_filter(args['term'])
+
+        def read():
+            with (tag_database if wait_for_result else database)() as db:
+                ids = [row['id'] for row in scoped_searches(db,sid,gid)]
+                # One extra row says whether anything follows without counting the whole result set.
+                rows, lookup_job = fetch_results_page(db,ids,args,limit+1,offset,wait_for_result=wait_for_result)
+                more = len(rows) > limit
+                posts = build_posts(db,rows[:limit],get_source,False)
+            last_chunk = args['chunk_offset']+limit >= args['per_page']
+            return dict(posts=posts,page=args['page'],per_page=args['per_page'],job=dict(lookup_job) if lookup_job else None,
+                        more_on_page=more and not last_chunk,has_next=more and last_chunk)
+
+        return search_response(app, read, wait_for_result and request.args.get('keepalive') == '1')
 
     @app.get('/api/collections/<int:gid>/posts/count')
     @app.get('/api/searches/<int:sid>/posts/count')
@@ -196,16 +231,22 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
         """Total matching posts only; slow filters cannot hold up the page itself."""
         per_page = positive(request.args.get('per_page', 48), 500)
         term = request.args.get('filter', '').strip()
-        with database() as db:
-            ids = [row['id'] for row in scoped_searches(db,sid,gid)]
-            filtered_sql, filtered_params, _ = build_filter(db,ids,term)
-            if filtered_sql is None:
-                total = db.execute('SELECT COALESCE(sum(total),0) FROM search_counts WHERE search_id IN ('+
-                                   ','.join('?' for _ in ids)+')',ids).fetchone()[0]
-            else:
-                total = db.execute('SELECT /*+ MAX_EXECUTION_TIME('+str(COUNT_LIMIT_MS)+') */ count(*) FROM ('+filtered_sql+') AS filtered',filtered_params).fetchone()[0]
-        total = int(total)
-        return jsonify(total=total,per_page=per_page,total_pages=max(1,(total+per_page-1)//per_page))
+        wait_for_result = is_saved_tag_filter(term)
+
+        def read():
+            with (tag_database if wait_for_result else database)() as db:
+                ids = [row['id'] for row in scoped_searches(db,sid,gid)]
+                filtered_sql, filtered_params, _ = build_filter(db,ids,term,wait_for_result=wait_for_result)
+                if filtered_sql is None:
+                    total = db.execute('SELECT COALESCE(sum(total),0) FROM search_counts WHERE search_id IN ('+
+                                       ','.join('?' for _ in ids)+')',ids).fetchone()[0]
+                else:
+                    hint = '' if wait_for_result else f'/*+ MAX_EXECUTION_TIME({COUNT_LIMIT_MS}) */ '
+                    total = db.execute('SELECT '+hint+'count(*) FROM ('+filtered_sql+') AS filtered',filtered_params).fetchone()[0]
+            total = int(total)
+            return dict(total=total,per_page=per_page,total_pages=max(1,(total+per_page-1)//per_page))
+
+        return search_response(app, read, wait_for_result and request.args.get('keepalive') == '1')
 
     @app.get('/api/collections/<int:gid>/posts')
     @app.get('/api/searches/<int:sid>/posts')

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from relational import Relational
 from query_shapes import READ_SHAPES
 _POOL=queue.LifoQueue(maxsize=24)
+DEFAULT_READ_TIMEOUT = 120
 from decimal import Decimal
 from pathlib import Path
 
@@ -79,7 +80,7 @@ def storage_sql(sql):
 
 class Connection(Relational):
     is_mysql=True
-    def __init__(self,raw):self.raw=raw;self.locked=False
+    def __init__(self,raw,*,pooled=True):self.raw=raw;self.locked=False;self.pooled=pooled
     def execute(self,sql,params=()):
         original=sql
         pragma=re.fullmatch(r'PRAGMA table_info\((\w+)\)',sql.strip(),re.I)
@@ -118,6 +119,10 @@ class Connection(Relational):
         if self.locked:
             cur=self.raw.cursor();cur.execute("SELECT RELEASE_LOCK(CONCAT(DATABASE(),':dispatch'))");self.locked=False
     def close(self):
+        if not self.pooled:
+            if self.raw.open:
+                self.raw.close()
+            return
         try:
             self.release();self.raw.rollback()
             _POOL.put_nowait(self.raw)
@@ -125,19 +130,24 @@ class Connection(Relational):
     def __enter__(self):return self
     def __exit__(self,typ,value,tb):self.rollback() if typ else self.commit()
 
-def connect():
+def connect(*,read_timeout=DEFAULT_READ_TIMEOUT):
     import pymysql
-    try:
-        raw=_POOL.get_nowait();raw.ping(reconnect=False);return Connection(raw)
-    except Exception:
-        if 'raw' in locals():raw.close()
+    pooled = read_timeout == DEFAULT_READ_TIMEOUT
+    if pooled:
+        try:
+            raw=_POOL.get_nowait();raw.ping(reconnect=False);return Connection(raw)
+        except Exception:
+            if 'raw' in locals():raw.close()
     password=Path(os.environ['MYSQL_PASSWORD_FILE']).read_text().strip() if os.environ.get('MYSQL_PASSWORD_FILE') else os.environ.get('MYSQL_PASSWORD','')
     ca=os.environ.get('MYSQL_SSL_CA')
     if not ca:raise RuntimeError('MYSQL_SSL_CA is required for verified MySQL TLS')
     context=ssl.create_default_context(cafile=ca)
-    raw=pymysql.connect(host=os.environ['MYSQL_HOST'],port=int(os.environ.get('MYSQL_PORT','3306')),user=os.environ.get('MYSQL_USER','booru_app'),password=password,database=os.environ.get('MYSQL_DATABASE','booru'),charset='utf8mb4',autocommit=False,connect_timeout=10,read_timeout=120,write_timeout=120,ssl=context,init_command="SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
-    with raw.cursor() as c:c.execute("SET time_zone='+00:00'")
-    return Connection(raw)
+    raw=pymysql.connect(host=os.environ['MYSQL_HOST'],port=int(os.environ.get('MYSQL_PORT','3306')),user=os.environ.get('MYSQL_USER','booru_app'),password=password,database=os.environ.get('MYSQL_DATABASE','booru'),charset='utf8mb4',autocommit=False,connect_timeout=10,read_timeout=read_timeout,write_timeout=120,ssl=context,init_command="SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    with raw.cursor() as c:
+        c.execute("SET time_zone='+00:00'")
+        if read_timeout is None:
+            c.execute("SET SESSION max_execution_time=0")
+    return Connection(raw,pooled=pooled)
 
 def startup():
     db=connect()
