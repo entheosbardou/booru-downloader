@@ -67,7 +67,7 @@ function browseRuntime(handlers){
  const rt=runtime({$:node,active:7,postsRequest:0,perPage:48,resultSort:'post_newest',page:1,selected:new Set(),
   state:{settings:{}},current:[],renderKey:'',pageLoading:false,activeSearch:()=>({count:2}),activePath:id=>'/searches/'+id,
   hasSearch:()=>true,setBusyControls(){},renderPosts(){},renderLibrary(){},renderSavedCrawlSites(){},toast(){},api:handlers});
- rt.run(source('browse.js'));rt.nodes=nodes;return rt;
+ rt.run(source('download_counts.js'));rt.run(source('browse.js'));rt.nodes=nodes;return rt;
 }
 async function testStalePageCancellation(){
  const pending=[];
@@ -138,6 +138,62 @@ async function testDownloadFilterUpdatesResultsAndCounts(){
  assert.equal(rt.context.current.length,0);
  assert.match(rt.nodes.get('browse-total').textContent,/0 matching results/);
  assert.equal(calls.filter(url=>url.includes('/posts/count')).length,2);
+}
+async function testStoredDownloadTotalsRefreshWithoutCountingOrReloadingThePage(){
+ let pageCalls=0;
+ const found={count:10,downloaded:3};
+ const rt=browseRuntime(async url=>{
+  if(url==='/library'){found.downloaded=4;return {}}
+  if(url.includes('/posts/status'))return {posts:[]};
+  assert.ok(url.includes('/posts/page'),'a stored tally never calls the count endpoint');
+  pageCalls++;
+  return {posts:[{record_id:7}],more_on_page:false,has_next:true};
+ });
+ rt.context.activeSearch=()=>found;
+ rt.run("$('download-filter').value='downloaded'");
+ await rt.run('loadPosts()');
+ assert.match(rt.nodes.get('browse-total').textContent,/3 matching results/);
+ await rt.run('refresh()');
+ assert.match(rt.nodes.get('browse-total').textContent,/4 matching results/);
+ assert.equal(pageCalls,1);
+}
+
+async function testPendingDownloadCountDoesNotBlockRefreshOrNavigation(){
+ const pages=[],counts=[];
+ let revision=0;
+ const rt=browseRuntime((url,body,options)=>{
+  if(url==='/library')return Promise.resolve({tag_index:{ready:true,updated:++revision*30}});
+  if(url.includes('/posts/status'))return Promise.resolve({posts:[]});
+  if(url.includes('/posts/count'))return new Promise(resolve=>counts.push({resolve,signal:options.signal}));
+  const page=Number(new URL(url,'https://example.test').searchParams.get('page'));
+  pages.push(page);
+  return Promise.resolve({posts:[{record_id:page}],more_on_page:false,has_next:true});
+ });
+ rt.run("$('download-filter').value='downloaded'; $('filter').value='blue_hair'");
+ await rt.run('loadPosts()');
+ assert.equal(counts.length,1);
+ assert.equal(rt.nodes.get('next').disabled,false);
+ await rt.run('refresh()');
+ rt.context.page=2;
+ await rt.run('loadPosts()');
+ assert.deepEqual(pages,[1,1,2]);
+ assert.equal(counts.length,1,'refresh and Next reuse the pending count');
+ assert.equal(counts[0].signal.aborted,false);
+ assert.equal(rt.context.current[0].record_id,2);
+ counts[0].resolve({total:1,total_pages:1});
+ await flush();
+ assert.equal(rt.context.page,2,'a count snapshot does not send the browser to another page');
+ assert.equal(rt.nodes.get('next').disabled,false,'the page response controls navigation');
+ assert.match(rt.nodes.get('browse-total').textContent,/1 matching results/);
+ rt.run("$('download-filter').value='not_downloaded'");
+ await rt.run('loadPosts()');
+ assert.equal(counts.length,2);
+ rt.run("$('download-filter').value='downloaded'");
+ await rt.run('loadPosts()');
+ assert.equal(counts[1].signal.aborted,true);
+ counts[1].resolve({total:999,total_pages:99});
+ await flush();
+ assert.match(rt.nodes.get('browse-total').textContent,/Counting matching results/);
 }
 async function testSectionsLoadIndependently(){
  const calls=[];
@@ -260,5 +316,7 @@ async function testLibraryRefreshPreservesSearchAndCount(){
  await testLibraryRefreshPreservesSearchAndCount();
  await testCollectionDownloadStatus();
  await testDownloadFilterUpdatesResultsAndCounts();
+ await testPendingDownloadCountDoesNotBlockRefreshOrNavigation();
+ await testStoredDownloadTotalsRefreshWithoutCountingOrReloadingThePage();
  console.log('PASS: preview handling, independent page/count loading, collection download status, library refresh isolation, cancellation, and manual retry after failure');
 })().catch(error=>{console.error(error);process.exitCode=1});

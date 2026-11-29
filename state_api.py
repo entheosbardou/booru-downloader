@@ -74,7 +74,7 @@ def register_state_routes(app, *, database, source_client, search_display_name,
           WHERE j.kind='download' AND j.status IN ('queued','running')
           AND EXISTS(SELECT 1 FROM matches m WHERE m.search_id=j.search_id AND m.post_id=j.download_post_id)
           GROUP BY j.search_id)
-          SELECT s.*,COALESCE(c.total,0) AS count,max(0,COALESCE(c.total,0)-COALESCE(p.total,0)) AS available
+          SELECT s.*,COALESCE(c.total,0) AS count,COALESCE(c.downloaded,0) AS downloaded,max(0,COALESCE(c.total,0)-COALESCE(p.total,0)) AS available
           FROM searches s LEFT JOIN search_counts c ON c.search_id=s.id LEFT JOIN pending p ON p.search_id=s.id
           WHERE s.deleted_at IS NULL ORDER BY s.id DESC""")]
         latest_crawls = {row['search_id']:row for row in db.execute("SELECT j.search_id,j.status,j.message FROM jobs j JOIN (SELECT search_id,max(id) AS id FROM jobs WHERE kind='crawl' GROUP BY search_id) latest ON latest.id=j.id")}
@@ -96,7 +96,8 @@ def register_state_routes(app, *, database, source_client, search_display_name,
             if not children:
                 continue
             collections.append(dict(parent, display_name=search_display_name(parent), folder_name=folders.get(query_key(parent['tags']),parent['folder_name']), children=[child['id'] for child in children],
-                                    count=sum(child['count'] for child in children), available=sum(child['available'] for child in children),
+                                    count=sum(child['count'] for child in children), downloaded=sum(child['downloaded'] for child in children),
+                                    available=sum(child['available'] for child in children),
                                     complete=all(child['complete'] for child in children), busy=any(child['busy'] for child in children),
                                     exhausted=sum(bool(child['complete']) for child in children)))
         return dict(tag_index=tag_index.status(db),searches=searches,collections=collections,settings={

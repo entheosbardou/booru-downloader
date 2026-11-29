@@ -87,7 +87,7 @@ class LibraryTests(unittest.TestCase):
         module=route_module('state_api'); app=Registrar();db=Mock()
         db.execute.side_effect=[
             [dict(id=1,name='Fixture',enabled=1,deleted_at=None)],
-            [dict(id=7,source_id=1,collection_id=3,tags='test',rating='',count=11,available=11,complete=0)],
+            [dict(id=7,source_id=1,collection_id=3,tags='test',rating='',count=11,downloaded=7,available=11,complete=0)],
             [],[],[dict(query_key='test',folder_name='shared')],
             [dict(id=3,tags='test',rating='',folder_name='test')],
         ]
@@ -101,6 +101,7 @@ class LibraryTests(unittest.TestCase):
         with patch.object(module.tag_index,'status',return_value=dict(ready=True)):
             result=app.routes['GET','/api/library']()
         self.assertEqual(result['collections'][0]['count'],11)
+        self.assertEqual(result['collections'][0]['downloaded'],7)
         self.assertEqual(result['collections'][0]['folder_name'],'shared')
         db.source_configs.assert_not_called();source_client.assert_not_called();root.is_dir.assert_not_called()
         self.assertNotIn('jobs',result)
@@ -124,7 +125,7 @@ class LibraryTests(unittest.TestCase):
 
 
 class CollectionDownloadStatusTests(unittest.TestCase):
-    def test_counts_distinct_saved_posts_with_present_files_across_sites(self):
+    def test_reads_stored_totals_across_active_site_searches(self):
         module = route_module('browse_api')
         app = Registrar()
         db = sqlite3.connect(':memory:')
@@ -132,15 +133,9 @@ class CollectionDownloadStatusTests(unittest.TestCase):
         self.addCleanup(db.close)
         db.executescript("""
           CREATE TABLE searches(id,complete,deleted_at);
-          CREATE TABLE matches(search_id,post_id);
-          CREATE TABLE post_media(id,post_id);
-          CREATE TABLE media_files(media_id,file_id);
-          CREATE TABLE file_locations(file_id,status);
+          CREATE TABLE search_counts(search_id,total,downloaded);
           INSERT INTO searches VALUES (7,1,NULL),(8,0,NULL),(9,1,'deleted'),(99,1,NULL);
-          INSERT INTO matches VALUES (7,1),(7,2),(8,1),(8,3),(9,4),(99,5);
-          INSERT INTO post_media VALUES (11,1),(12,2),(13,3),(14,4),(15,5);
-          INSERT INTO media_files VALUES (11,21),(12,22),(13,23),(14,24),(15,25);
-          INSERT INTO file_locations VALUES (21,'present'),(21,'present'),(23,'missing'),(24,'present'),(25,'present');
+          INSERT INTO search_counts VALUES (7,2,1),(8,1,0),(9,1,1),(99,1,1);
         """)
 
         @contextmanager
@@ -153,11 +148,11 @@ class CollectionDownloadStatusTests(unittest.TestCase):
         check = app.routes['GET', '/api/collections/<int:gid>/download-status']
         self.assertEqual(check(gid=1), dict(total=3, downloaded=1, exhausted=False))
         db.executescript("""
-          INSERT INTO file_locations VALUES (22,'present'),(23,'present');
+          UPDATE search_counts SET downloaded=total WHERE search_id IN (7,8);
           UPDATE searches SET complete=1 WHERE id=8;
         """)
         self.assertEqual(check(gid=1), dict(total=3, downloaded=3, exhausted=True))
-        db.execute('DELETE FROM matches WHERE search_id IN (7,8)')
+        db.execute('DELETE FROM search_counts WHERE search_id IN (7,8)')
         self.assertEqual(check(gid=1), dict(total=0, downloaded=0, exhausted=True))
 
 
@@ -177,13 +172,13 @@ class BrowseTests(unittest.TestCase):
           CREATE TABLE media_files(media_id,file_id);
           CREATE TABLE file_locations(file_id,status);
           CREATE TABLE jobs(kind,status,download_post_id);
-          CREATE TABLE search_counts(search_id,total);
+          CREATE TABLE search_counts(search_id,total,downloaded);
           INSERT INTO result_order VALUES(1,7,1,10,1,20),(2,7,2,20,2,30),(3,8,3,30,3,40),(4,99,4,40,4,50);
           INSERT INTO post_records VALUES(1,1,'100','one',10),(2,1,'200','two',20),(3,1,'300','three',30),(4,1,'400','outside',40);
           INSERT INTO post_media VALUES(12,2); INSERT INTO media_files VALUES(12,22);
           INSERT INTO file_locations VALUES(22,'present');
           INSERT INTO jobs VALUES('download','queued',3);
-          INSERT INTO search_counts VALUES(7,2),(8,1),(99,1);
+          INSERT INTO search_counts VALUES(7,2,1),(8,1,0),(99,1,0);
         """)
         @contextmanager
         def database():yield self.db
@@ -335,6 +330,28 @@ class BrowseFilterTests(BrowseTests):
         for suffix in ('', '/page', '/count'):
             with self.assertRaisesRegex(ValueError, 'supported download state'):
                 self.endpoint(suffix, download_state='invalid')
+
+    def test_download_count_admission_leaves_page_and_normal_counts_available(self):
+        build_filter = self.module.build_filter
+        def while_count_running(db, ids, term, **kwargs):
+            with patch.object(self.module, 'build_filter', wraps=build_filter):
+                busy, status = self.endpoint('/count', filter='blue_hair', download_state='not_downloaded')
+                self.assertEqual(status, 503)
+                self.assertIn('running', busy['error'])
+                self.assertEqual(self.endpoint('/count', download_state='downloaded')['total'], 1)
+                page = self.endpoint('/page', download_state='downloaded')
+                self.assertEqual([post['record_id'] for post in page['posts']], [2])
+                self.assertEqual(self.endpoint('/count')['total'], 3)
+            return build_filter(db, ids, term, **kwargs)
+        with patch.object(self.module, 'build_filter', side_effect=while_count_running):
+            self.assertEqual(self.endpoint('/count', filter='blue_hair', download_state='downloaded')['total'], 1)
+        self.assertEqual(self.endpoint('/count', filter='blue_hair', download_state='not_downloaded')['total'], 1)
+
+    def test_download_filtered_count_has_a_deadline_even_with_tags(self):
+        statements = []
+        self.db.set_trace_callback(statements.append)
+        self.assertEqual(self.endpoint('/count', filter='blue_hair', download_state='downloaded', keepalive='1')['total'], 1)
+        self.assertTrue(any('SELECT /*+ MAX_EXECUTION_TIME(20000) */ count(*)' in sql for sql in statements))
 
     def test_download_filter_combines_with_tags_in_each_query_plan(self):
         for _ in self.each_route():

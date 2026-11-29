@@ -31,12 +31,16 @@ def step(db, search_id):
         db.raw_execute('DELETE FROM jobs WHERE id IN (' + ','.join(['%s'] * len(jobs)) + ')', jobs)
         return False
 
-    posts = [r[0] for r in db.raw_execute('SELECT post_id FROM collection_posts WHERE search_id=%s ORDER BY post_id LIMIT %s', (search_id, BATCH)).fetchall()]
-    if posts:
+    memberships = db.raw_execute('SELECT post_id,downloaded FROM collection_posts WHERE search_id=%s ORDER BY post_id LIMIT %s FOR UPDATE',
+                                 (search_id, BATCH)).fetchall()
+    if memberships:
+        posts = [row[0] for row in memberships]
         marks = ','.join(['%s'] * len(posts))
         args = (search_id, *posts)
         db.raw_execute(f'DELETE FROM result_order WHERE search_id=%s AND post_id IN ({marks})', args)
         db.raw_execute(f'DELETE FROM collection_posts WHERE search_id=%s AND post_id IN ({marks})', args)
+        db.raw_execute('UPDATE search_counts SET total=total-%s,downloaded=downloaded-%s WHERE search_id=%s',
+                       (len(posts),sum(row[1] for row in memberships),search_id))
         orphan = [r[0] for r in db.raw_execute(
             f'SELECT p.id FROM posts p WHERE p.id IN ({marks}) '
             'AND NOT EXISTS (SELECT 1 FROM collection_posts cp WHERE cp.post_id=p.id) '

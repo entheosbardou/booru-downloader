@@ -192,6 +192,7 @@ async function removePosts(ids){
     current=current.filter(post=>!removed.has(post.record_id));
     renderPosts();
     totalCache={key:'',data:null};
+    invalidateDownloadResultCount();
     renderKey='';
     failedBrowseSelection=null;
     await refresh({fresh:true});
@@ -228,7 +229,7 @@ $('result-sort').onchange=()=>{resultSort=$('result-sort').value;page=1;selected
 $('per-page').value=perPage;
 $('per-page').onchange=()=>{if(!$('per-page').reportValidity())return;perPage=Number($('per-page').value);page=1;try{localStorage.setItem('results-per-page',String(perPage))}catch{}loadPosts().catch(e=>toast(e.message,true))};
 let pageSizeTimer;$('per-page').oninput=()=>{clearTimeout(pageSizeTimer);pageSizeTimer=setTimeout(()=>$('per-page').onchange(),400)};
-$('browse-form').onsubmit=event=>{event.preventDefault();clearTimeout(pageSizeTimer);perPage=Number($('per-page').value);try{localStorage.setItem('results-per-page',String(perPage))}catch{}page=Number($('page-number').value);if(downloadFilter()!=='all')totalCache={key:'',data:null};loadPosts({scrollTop:true}).catch(e=>toast(e.message,true))};
+$('browse-form').onsubmit=event=>{event.preventDefault();clearTimeout(pageSizeTimer);perPage=Number($('per-page').value);try{localStorage.setItem('results-per-page',String(perPage))}catch{}page=Number($('page-number').value);if(downloadFilter()!=='all')invalidateDownloadResultCount();loadPosts({scrollTop:true}).catch(e=>toast(e.message,true))};
 
 let chosenSites=new Set(),sitePickerKey='',editingSite=null;
 let eligibleSites=new Set();

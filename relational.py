@@ -5,6 +5,7 @@ from tempfile import NamedTemporaryFile
 from pathlib import Path
 from datetime import datetime, timezone
 from rate_groups import group_sources
+from download_counts import enqueue_files
 
 SOURCE_FIELDS = ('api_url','api_path','post_path','download_subdir','user_agent','min_delay',
     'download_interval','requires_credentials','auth_mode','api_key_name','response_path',
@@ -273,6 +274,8 @@ class Relational:
     def record_download(self,post_id,path,md5,completed,sha256=None,size=None):
         root=self.storage_root(path);base=os.environ.get('DOWNLOAD_ROOT','/downloads').rstrip('/')+'/'
         relative=str(path)[len(base):];path_hash=hashlib.sha256(relative.encode()).digest()
+        previous=self.raw_execute('SELECT file_id,status FROM file_locations WHERE storage_root_id=%s AND path_hash=%s',
+                                  (root,path_hash)).fetchone()
         r=self.raw_execute('SELECT id FROM files WHERE sha256=%s',(sha256,)).fetchone() if sha256 else None
         if not r:
             r=self.raw_execute('SELECT f.id FROM file_locations l JOIN files f ON f.id=l.file_id WHERE l.storage_root_id=%s AND l.path_hash=%s AND f.md5=%s',(root,path_hash,md5)).fetchone()
@@ -281,10 +284,22 @@ class Relational:
             self.raw_execute('UPDATE files SET sha256=%s,md5=%s,size_bytes=%s,verified_at=%s WHERE id=%s',(sha256,md5,size,utc(completed),fid))
         self.raw_execute('INSERT INTO file_locations(file_id,storage_root_id,relative_path,path_hash,downloaded_at) VALUES(%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE file_id=VALUES(file_id),status=\'present\',downloaded_at=VALUES(downloaded_at)',(fid,root,relative,path_hash,utc(completed)))
         mid=self.raw_execute("SELECT id FROM post_media WHERE post_id=%s AND media_role='original' AND position=0",(post_id,)).fetchone()[0]
-        self.raw_execute('INSERT IGNORE INTO media_files VALUES(%s,%s)',(mid,fid))
+        link = self.raw_execute('INSERT IGNORE INTO media_files VALUES(%s,%s)',(mid,fid))
+        if not previous or previous[0] != fid or previous[1] != 'present' or link.rowcount:
+            enqueue_files(self, {fid, previous[0]} if previous else {fid})
 
     def missing_download(self,post_id,path):
-        self.raw_execute("UPDATE file_locations l JOIN storage_roots r ON r.id=l.storage_root_id JOIN media_files mf ON mf.file_id=l.file_id JOIN post_media m ON m.id=mf.media_id SET l.status='missing',l.last_checked_at=UTC_TIMESTAMP(6) WHERE m.post_id=%s AND CONCAT(TRIM(TRAILING '/' FROM r.configured_path),'/',l.relative_path)=%s",(post_id,path))
+        locations = self.raw_execute("""SELECT l.id,l.file_id
+            FROM file_locations l JOIN storage_roots r ON r.id=l.storage_root_id
+            JOIN media_files mf ON mf.file_id=l.file_id JOIN post_media m ON m.id=mf.media_id
+            WHERE m.post_id=%s AND l.status='present'
+              AND CONCAT(TRIM(TRAILING '/' FROM r.configured_path),'/',l.relative_path)=%s
+            ORDER BY l.id FOR UPDATE""", (post_id, path)).fetchall()
+        if locations:
+            ids = sorted({row[0] for row in locations})
+            slots = ','.join(['%s'] * len(ids))
+            self.raw_execute(f"UPDATE file_locations SET status='missing',last_checked_at=UTC_TIMESTAMP(6) WHERE id IN ({slots})", ids)
+            enqueue_files(self, {row[1] for row in locations})
 
     def set_backoff(self,source_id,until,failures):
         for member_id,_ in group_sources(self,source_id):

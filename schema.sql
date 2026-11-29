@@ -16,6 +16,7 @@ CREATE TABLE `collection_posts` (
   `post_id` bigint NOT NULL,
   `added_key` bigint NOT NULL AUTO_INCREMENT,
   `discovered_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `downloaded` tinyint(1) NOT NULL DEFAULT 0,
   PRIMARY KEY (`search_id`,`post_id`),
   UNIQUE KEY `matches_added_key` (`added_key`),
   KEY `matches_post` (`post_id`,`search_id`),
@@ -332,6 +333,7 @@ CREATE TABLE `schema_migrations` (
 CREATE TABLE `search_counts` (
   `search_id` bigint NOT NULL,
   `total` bigint NOT NULL,
+  `downloaded` bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (`search_id`),
   CONSTRAINT `search_counts_ibfk_1` FOREIGN KEY (`search_id`) REFERENCES `collection_sources` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
@@ -503,5 +505,11 @@ CREATE TABLE `tags` (
 /*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;
 
 
+CREATE TABLE `download_count_pending` (
+  `post_id` bigint NOT NULL,
+  PRIMARY KEY (`post_id`),
+  CONSTRAINT `download_count_pending_post` FOREIGN KEY (`post_id`) REFERENCES `posts` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 -- Marks a newly initialized relational database as ready for this app.
-INSERT IGNORE INTO schema_migrations(version) VALUES ('relational_v2');
+INSERT IGNORE INTO schema_migrations(version) VALUES ('relational_v2'), ('stored_download_counts_v1');

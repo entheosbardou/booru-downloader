@@ -28,6 +28,7 @@ from rate_limits import governor, Deferred
 from rate_groups import group_sources, group
 import tag_index
 import purge_search
+import download_counts
 from search_sites import prepare_sites
 from relational import post_value, save_sankaku_session
 from library_groups import query_key, register_collection, shared_folder, migrate_library_groups
@@ -890,11 +891,13 @@ def skip_saved_post(record_id):
         already_skipped = post['availability_status'] in ('empty_redirect','skipped')
         if not already_skipped:
             db.execute("UPDATE posts SET availability_status='skipped' WHERE id=?",(record_id,))
-        linked = db.execute('SELECT search_id,count(*) AS total FROM matches WHERE post_id=? GROUP BY search_id',(record_id,)).fetchall()
+        linked = db.execute('SELECT search_id,downloaded FROM matches WHERE post_id=? ORDER BY search_id FOR UPDATE',
+                            (record_id,)).fetchall()
         db.execute('DELETE FROM result_order WHERE post_id=?',(record_id,))
         db.execute('DELETE FROM matches WHERE post_id=?',(record_id,))
         for row in linked:
-            db.raw_execute('UPDATE search_counts SET total=GREATEST(0,total-%s) WHERE search_id=%s',(row['total'],row['search_id']))
+            db.raw_execute('UPDATE search_counts SET total=total-1,downloaded=downloaded-%s WHERE search_id=%s',
+                           (row['downloaded'],row['search_id']))
         cleared = db.execute("""UPDATE jobs SET status='cleared',cancel=1,message='Post skipped by user'
           WHERE kind='download' AND download_post_id=? AND status IN ('queued','error','stopped')""",(record_id,)).rowcount
         stopping = db.execute("""UPDATE jobs SET cancel=1,message='Post skipped by user; stopping download'
@@ -902,7 +905,7 @@ def skip_saved_post(record_id):
         deleted_files, shared_files = remove_skipped_post_files(db, record_id)
     WAKE.set()
     return dict(skipped=True,already_skipped=already_skipped,
-                removed_results=sum(row['total'] for row in linked),cleared_downloads=cleared,
+                removed_results=len(linked),cleared_downloads=cleared,
                 stopping_downloads=stopping,deleted_files=deleted_files,shared_files=shared_files)
 
 
@@ -1496,6 +1499,7 @@ if os.environ.get('DISABLE_WORKER') != '1':
     threading.Thread(target=search_purge_worker,name='search-purge',daemon=True).start()
     threading.Thread(target=archived_source_cleanup_worker,name='archived-site-cleanup',daemon=True).start()
     threading.Thread(target=tag_index.run,args=(database,app.logger),name='saved-tag-index',daemon=True).start()
+    threading.Thread(target=download_counts.run,args=(database,app.logger),name='download-counts',daemon=True).start()
     for kind, count in [('crawl', SEARCH_WORKERS), ('download', DOWNLOAD_WORKERS)]:
         for index in range(count):
             threading.Thread(target=worker, args=(kind,), name=f'{kind}-worker-{index+1}', daemon=True).start()

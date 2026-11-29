@@ -1,8 +1,10 @@
 """Paged saved results and visible download status, independent of Activity."""
 import re
 from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Lock
 from flask import Response, jsonify, request
 from relational import post_value
+from download_counts import downloaded_post
 import tag_index
 
 
@@ -45,21 +47,14 @@ def fast_page_query(ids, sort, limit, offset):
 # Statement deadlines for the synchronous API and non-tag lookups.
 PAGE_LIMIT_MS = 20000
 COUNT_LIMIT_MS = 100000
-
-def downloaded_post(post_id):
-    return f"""EXISTS(SELECT 1 FROM post_media saved_media
-              JOIN media_files saved_link ON saved_link.media_id=saved_media.id
-              JOIN file_locations saved_location ON saved_location.file_id=saved_link.file_id
-              WHERE saved_media.post_id={post_id} AND saved_location.status='present')"""
-
+DOWNLOAD_COUNT_LIMIT_MS = 20000
 
 STATUS_COLUMNS = f""",
               {downloaded_post('p.id')} AS downloaded,
               EXISTS(SELECT 1 FROM jobs j WHERE j.kind='download' AND j.status IN ('queued','running') AND j.download_post_id=p.id) AS queued"""
 
 
-def download_filter():
-    state = request.args.get('download_state', 'all')
+def download_filter(state):
     if state == 'all':
         return ''
     if state == 'downloaded':
@@ -79,9 +74,16 @@ def browse_args(positive):
     sort = request.args.get('sort','post_newest')
     if sort not in SORT_FIELDS:
         raise ValueError('Choose a supported result sort order.')
+    download_state = request.args.get('download_state', 'all')
     return dict(page=positive(request.args.get('page', 1), 1000000), per_page=per_page, chunk_size=chunk_size,
-                chunk_offset=chunk_offset, term=request.args.get('filter', '').strip(), sort=sort, download_filter=download_filter(),
+                chunk_offset=chunk_offset, term=request.args.get('filter', '').strip(), sort=sort, download_state=download_state, download_filter=download_filter(download_state),
                 direction='ASC' if sort in ('post_oldest','added_oldest') else 'DESC')
+
+
+def stored_result_total(db, ids, download_state):
+    column = {'all': 'total', 'downloaded': 'downloaded', 'not_downloaded': 'total-downloaded'}[download_state]
+    slots = ','.join('?' for _ in ids)
+    return db.execute(f'SELECT COALESCE(SUM({column}),0) FROM search_counts WHERE search_id IN ({slots})', ids).fetchone()[0]
 
 
 def is_saved_tag_filter(term):
@@ -227,19 +229,35 @@ def build_posts(db, rows, get_source, with_status):
 def register_browse_routes(app, *, database, scoped_searches, get_source, positive, tag_database=None):
     tag_database = tag_database or database
 
+    download_count_slot = Lock()
+
+    def download_count_response(read):
+        if not download_count_slot.acquire(blocking=False):
+            return jsonify(error='Another download count is running. Please retry.'), 503
+        try:
+            return jsonify(read())
+        except tag_index.PlanningTimeout:
+            return jsonify(error='The download count timed out. Please retry.'), 503
+        except Exception as exc:
+            # Import only on an error. The lightweight route fixtures do not require PyMySQL.
+            if getattr(exc, 'args', ()) and exc.args[0] == 3024:
+                from pymysql.err import OperationalError
+                if isinstance(exc, OperationalError):
+                    return jsonify(error='The download count timed out. Please retry.'), 503
+            raise
+        finally:
+            download_count_slot.release()
+
     @app.get('/api/collections/<int:gid>/download-status')
     def collection_download_status(gid):
         with database() as db:
-            searches = scoped_searches(db, gid=gid)
-            ids = [search['id'] for search in searches]
+            ids = [search['id'] for search in scoped_searches(db, gid=gid)]
             slots = ','.join('?' for _ in ids)
-            row = db.execute(f"""SELECT /*+ MAX_EXECUTION_TIME({COUNT_LIMIT_MS}) */
-                COUNT(DISTINCT m.post_id) AS total,
-                COUNT(DISTINCT CASE WHEN {downloaded_post('m.post_id')} THEN m.post_id END) AS downloaded,
-                MIN(s.complete) AS exhausted
-                FROM searches s LEFT JOIN matches m ON m.search_id=s.id
+            row = db.execute(f"""SELECT COALESCE(SUM(c.total),0) AS total,
+                COALESCE(SUM(c.downloaded),0) AS downloaded, MIN(s.complete) AS exhausted
+                FROM searches s LEFT JOIN search_counts c ON c.search_id=s.id
                 WHERE s.id IN ({slots}) AND s.deleted_at IS NULL""", ids).fetchone()
-        return jsonify(total=row['total'], downloaded=row['downloaded'], exhausted=bool(row['exhausted']))
+        return jsonify(total=int(row['total']), downloaded=int(row['downloaded']), exhausted=bool(row['exhausted']))
 
     @app.get('/api/collections/<int:gid>/posts/page')
     @app.get('/api/searches/<int:sid>/posts/page')
@@ -269,22 +287,25 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
         """Total matching posts only; slow filters cannot hold up the page itself."""
         per_page = positive(request.args.get('per_page', 48), 500)
         term = request.args.get('filter', '').strip()
-        wait_for_result = is_saved_tag_filter(term)
-        download_predicate = download_filter()
+        download_state = request.args.get('download_state', 'all')
+        download_predicate = download_filter(download_state)
+        wait_for_result = not download_predicate and is_saved_tag_filter(term)
 
         def read():
             with (tag_database if wait_for_result else database)() as db:
                 ids = [row['id'] for row in scoped_searches(db,sid,gid)]
-                filtered_sql, filtered_params, _ = build_filter(db,ids,term,download_filter=download_predicate,wait_for_result=wait_for_result)
-                if filtered_sql is None:
-                    total = db.execute('SELECT COALESCE(sum(total),0) FROM search_counts WHERE search_id IN ('+
-                                       ','.join('?' for _ in ids)+')',ids).fetchone()[0]
+                if not term:
+                    total = stored_result_total(db, ids, download_state)
                 else:
-                    hint = '' if wait_for_result else f'/*+ MAX_EXECUTION_TIME({COUNT_LIMIT_MS}) */ '
+                    filtered_sql, filtered_params, _ = build_filter(db,ids,term,download_filter=download_predicate,wait_for_result=wait_for_result)
+                    limit = DOWNLOAD_COUNT_LIMIT_MS if download_predicate else COUNT_LIMIT_MS
+                    hint = '' if wait_for_result else f'/*+ MAX_EXECUTION_TIME({limit}) */ '
                     total = db.execute('SELECT '+hint+'count(*) FROM ('+filtered_sql+') AS filtered',filtered_params).fetchone()[0]
             total = int(total)
             return dict(total=total,per_page=per_page,total_pages=max(1,(total+per_page-1)//per_page))
 
+        if download_predicate and term:
+            return download_count_response(read)
         return search_response(app, read, wait_for_result and request.args.get('keepalive') == '1')
 
     @app.get('/api/collections/<int:gid>/posts')
@@ -297,9 +318,8 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
         with database() as db:
             ids = [row['id'] for row in scoped_searches(db,sid,gid)]
             filtered_sql, filtered_params, lookup_job = build_filter(db,ids,args['term'],download_filter=args['download_filter'])
-            if filtered_sql is None:
-                total = db.execute('SELECT COALESCE(sum(total),0) FROM search_counts WHERE search_id IN ('+
-                                   ','.join('?' for _ in ids)+')',ids).fetchone()[0]
+            if not args['term']:
+                total = stored_result_total(db, ids, args['download_state'])
             elif args['term'][:3].casefold() in ('id:',) or args['term'][:4].casefold() == 'job:':
                 total = db.execute('SELECT count(*) FROM ('+filtered_sql+') AS filtered',filtered_params).fetchone()[0]
             else:

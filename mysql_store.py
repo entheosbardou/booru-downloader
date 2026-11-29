@@ -3,6 +3,7 @@ import os,re,ssl,queue
 from datetime import datetime, timezone
 from relational import Relational
 from query_shapes import READ_SHAPES
+from download_counts import VERSION as DOWNLOAD_COUNTS_VERSION, WAKE as DOWNLOAD_COUNTS_WAKE, enqueue_memberships
 _POOL=queue.LifoQueue(maxsize=24)
 DEFAULT_READ_TIMEOUT = 120
 from decimal import Decimal
@@ -80,7 +81,11 @@ def storage_sql(sql):
 
 class Connection(Relational):
     is_mysql=True
-    def __init__(self,raw,*,pooled=True):self.raw=raw;self.locked=False;self.pooled=pooled
+    def __init__(self,raw,*,pooled=True):
+        self.raw=raw
+        self.locked=False
+        self.pooled=pooled
+        self.download_counts_dirty=False
     def execute(self,sql,params=()):
         original=sql
         pragma=re.fullmatch(r'PRAGMA table_info\((\w+)\)',sql.strip(),re.I)
@@ -97,7 +102,8 @@ class Connection(Relational):
         cur=self.raw.cursor();cur.execute(sql,tuple(params));result=Cursor(cur)
         if re.match(r'INSERT OR IGNORE INTO matches\b',original,re.I) and cur.rowcount:
             search_id=params[0]
-            self.raw_execute('INSERT INTO search_counts VALUES(%s,%s) ON DUPLICATE KEY UPDATE total=total+VALUES(total)',(search_id,cur.rowcount))
+            enqueue_memberships(self, search_id, params[1] if 'VALUES' in original.upper() else None)
+            self.raw_execute('INSERT INTO search_counts(search_id,total) VALUES(%s,%s) ON DUPLICATE KEY UPDATE total=total+VALUES(total)',(search_id,cur.rowcount))
             condition=' AND m.post_id=%s' if 'VALUES' in original.upper() else ''
             self.raw_execute("INSERT IGNORE INTO result_order SELECT m.search_id,m.post_id,m.added_key,p.sort_key,COALESCE(p.score,0),COALESCE(pm.width,0)*COALESCE(pm.height,0) FROM collection_posts m JOIN posts p ON p.id=m.post_id JOIN post_media pm ON pm.post_id=p.id AND pm.media_role='original' AND pm.position=0 WHERE m.search_id=%s"+condition,(search_id,params[1]) if condition else (search_id,))
         # Conditional uniqueness is represented by ordinary values maintained here.
@@ -113,8 +119,17 @@ class Connection(Relational):
                     else:
                         raise ValueError('Collection write needs a scoped active-key update.')
         return result
-    def commit(self):self.raw.commit();self.release()
-    def rollback(self):self.raw.rollback();self.release()
+    def commit(self):
+        self.raw.commit()
+        if self.download_counts_dirty:
+            self.download_counts_dirty=False
+            DOWNLOAD_COUNTS_WAKE.set()
+        self.release()
+
+    def rollback(self):
+        self.raw.rollback()
+        self.download_counts_dirty=False
+        self.release()
     def release(self):
         if self.locked:
             cur=self.raw.cursor();cur.execute("SELECT RELEASE_LOCK(CONCAT(DATABASE(),':dispatch'))");self.locked=False
@@ -154,5 +169,7 @@ def startup():
     try:
         with db:
             if not db.execute("SELECT 1 FROM schema_migrations WHERE version='relational_v2'").fetchone():raise RuntimeError('Relational migration is incomplete; refusing to start workers')
+            if not db.execute('SELECT 1 FROM schema_migrations WHERE version=?', (DOWNLOAD_COUNTS_VERSION,)).fetchone():
+                raise RuntimeError('Stored download counts must be backfilled before starting this version.')
             db.execute("UPDATE jobs SET status=CASE WHEN cancel=1 THEN 'stopped' ELSE 'queued' END,message='Recovered after restart' WHERE status='running'")
     finally:db.close()
