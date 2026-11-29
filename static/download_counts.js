@@ -37,7 +37,16 @@ async function checkCollectionDownloads(){
  }
 }
 
-$('check-collection-downloads').onclick=checkCollectionDownloads;
+function renderSelectedResultTotals(){
+ const found=activeSearch(),status=$('count');
+ if(!found){status.textContent='';return}
+ const counts=[`${found.count.toLocaleString()} saved`];
+ if(Number.isInteger(found.downloaded)){
+  counts.push(`${found.downloaded.toLocaleString()} downloaded`,
+              `${(found.count-found.downloaded).toLocaleString()} remaining`);
+ }
+ status.textContent=counts.join(' · ');
+}
 
 function downloadResultCountLabel(total,totalPages){
  return `${total.toLocaleString()} matching results · ${totalPages.toLocaleString()} pages`;

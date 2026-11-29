@@ -289,4 +289,5 @@ async function refreshStorage(){
  $('mount-status').textContent=result.root_available?'Download mount is available. Saving a folder checks that it is writable.':'Download mount is unavailable.'}
  catch(error){$('mount-status').textContent='Storage check unavailable. Saved searches can still be browsed.'}
 }
+$('check-collection-downloads').onclick=checkCollectionDownloads;
 pollState();pollActivity();refreshSites();refreshStorage();

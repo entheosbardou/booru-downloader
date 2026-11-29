@@ -16,6 +16,20 @@ function runtime(extra={}){
    await flush();
  }};
 }
+function testScriptsInitializeInPageOrder(){
+ const nodes=new Map();
+ const node=id=>{
+  if(!nodes.has(id))nodes.set(id,{value:'',options:[]});
+  return nodes.get(id);
+ };
+ const rt=runtime({document:{getElementById:node},fetch:()=>new Promise(()=>{})});
+ const scripts=[...source('index.html').matchAll(/<script src="\/static\/([^"]+)"><\/script>/g)];
+ assert.ok(scripts.length>0);
+ for(const [,name] of scripts)rt.run(source(name));
+ assert.equal(node('check-collection-downloads').onclick.name,'checkCollectionDownloads');
+ rt.run("state.collections=[{id:1,count:9,downloaded:6}];active='g-1';renderSelectedResultTotals()");
+ assert.equal(node('count').textContent,'9 saved · 6 downloaded · 3 remaining');
+}
 const image=()=>({isConnected:true,src:'',addEventListener(){}});
 const busy=()=>({ok:false,status:503,headers:{get:name=>name==='X-Preview-Busy'?'1':'60'},body:{cancel:async()=>{}}});
 const success=()=>({ok:true,status:200,blob:async()=>({})});
@@ -92,7 +106,7 @@ async function testCollectionDownloadStatus(){
  rt.run('resetCollectionDownloadStatus()');
  const button=rt.nodes.get('check-collection-downloads'),status=rt.nodes.get('collection-download-status');
  async function check(data,pattern){
-  const request=button.onclick();
+  const request=rt.run('checkCollectionDownloads()');
   assert.equal(button.disabled,true);
   assert.equal(pending.at(-1).url,'/collections/1/download-status');
   pending.at(-1).resolve(data);
@@ -104,11 +118,11 @@ async function testCollectionDownloadStatus(){
  await check({total:5,downloaded:5,exhausted:false},/^All saved posts downloaded.*Site searches unfinished/);
  await check({total:5,downloaded:5,exhausted:true},/^Fully downloaded/);
  await check({total:0,downloaded:0,exhausted:true},/^No saved posts/);
- const failed=button.onclick();
+ const failed=rt.run('checkCollectionDownloads()');
  pending.at(-1).reject(Error('Timed out'));
  await failed;
  assert.match(status.textContent,/^Could not check downloads/);
- const stale=button.onclick();
+ const stale=rt.run('checkCollectionDownloads()');
  rt.context.active=7;
  rt.run('resetCollectionDownloadStatus()');
  assert.equal(pending.at(-1).signal.aborted,true);
@@ -309,6 +323,7 @@ async function testLibraryRefreshPreservesSearchAndCount(){
  assert.equal(rt.run('shouldRefreshPosts()'),true,'the changed library can refresh after the count finishes');
 }
 (async()=>{
+ testScriptsInitializeInPageOrder();
  await testCooldown();await testDetachedImage();await testRequestBodyTimeout();await testStalePageCancellation();await testSectionsLoadIndependently();
  await testLongSearchResponseHasNoBrowserDeadline();
  await testTagCountAfterRender();
