@@ -155,7 +155,7 @@ def posting_count(db, term_ids, cap):
                       ','.join('?' for _ in term_ids)+') LIMIT '+str(int(cap)+1)+') AS bounded', term_ids).fetchone()[0]
 
 
-def filter_query(db, search_ids, text, *, scoped_page=None, wait_for_result=False):
+def filter_query(db, search_ids, text, *, scoped_page=None, wait_for_result=False, post_predicate=''):
     """Rows of result_order matching the filter, planned so no step scales with the whole library.
 
     Resolve each filter word to the tag ids containing it, then walk whichever is smaller: the tag's
@@ -167,6 +167,7 @@ def filter_query(db, search_ids, text, *, scoped_page=None, wait_for_result=Fals
     slots = ','.join('?' for _ in search_ids)
 
     def scoped(join, predicate, args):
+        predicate += post_predicate
         if scoped_page is not None:
             page = scoped_page(join, predicate, args)
             if page is not None:
@@ -232,7 +233,7 @@ def filter_query(db, search_ids, text, *, scoped_page=None, wait_for_result=Fals
         sql = ('SELECT ro.* FROM (SELECT DISTINCT post_id FROM post_tags WHERE tag_id IN ('+
                ','.join('?' for _ in rarest_ids)+')) AS candidates '
                'JOIN result_order ro ON ro.post_id=candidates.post_id'+text_join+
-               ' WHERE ro.search_id IN ('+slots+')'+extra_sql+text_test)
+               ' WHERE ro.search_id IN ('+slots+')'+extra_sql+text_test+post_predicate)
         return sql, [*rarest_ids, *search_ids, *extra_args, *text_args]
     # Every filter word is more common than the collection is large: check the collection's own posts.
     return scoped_result

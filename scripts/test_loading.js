@@ -81,6 +81,64 @@ async function testStalePageCancellation(){
  pending[1].resolve(page(8));await second;pending[0].resolve(page(7));await first;
  assert.equal(rt.context.current[0].record_id,8,'late results cannot overwrite the chosen search');
 }
+async function testCollectionDownloadStatus(){
+ const pending=[];
+ const rt=browseRuntime((url,body,{signal})=>new Promise((resolve,reject)=>{
+  pending.push({url,signal,resolve,reject});
+ }));
+ rt.context.activeSearch=()=>typeof rt.context.active==='string'?{children:[7,8]}:{};
+ rt.context.activePath=()=>'/collections/'+rt.context.active.slice(2);
+ rt.context.active='g-1';
+ rt.run('resetCollectionDownloadStatus()');
+ const button=rt.nodes.get('check-collection-downloads'),status=rt.nodes.get('collection-download-status');
+ async function check(data,pattern){
+  const request=button.onclick();
+  assert.equal(button.disabled,true);
+  assert.equal(pending.at(-1).url,'/collections/1/download-status');
+  pending.at(-1).resolve(data);
+  await request;
+  assert.match(status.textContent,pattern);
+  assert.equal(button.disabled,false);
+ }
+ await check({total:5,downloaded:3,exhausted:true},/^3 of 5 downloaded · 2 remaining/);
+ await check({total:5,downloaded:5,exhausted:false},/^All saved posts downloaded.*Site searches unfinished/);
+ await check({total:5,downloaded:5,exhausted:true},/^Fully downloaded/);
+ await check({total:0,downloaded:0,exhausted:true},/^No saved posts/);
+ const failed=button.onclick();
+ pending.at(-1).reject(Error('Timed out'));
+ await failed;
+ assert.match(status.textContent,/^Could not check downloads/);
+ const stale=button.onclick();
+ rt.context.active=7;
+ rt.run('resetCollectionDownloadStatus()');
+ assert.equal(pending.at(-1).signal.aborted,true);
+ pending.at(-1).resolve({total:5,downloaded:5,exhausted:true});
+ await stale;
+ assert.equal(status.textContent,'');
+}
+async function testDownloadFilterUpdatesResultsAndCounts(){
+ const calls=[];
+ let saved=false;
+ const rt=browseRuntime(async (url,body)=>{
+  calls.push(url);
+  if(url.includes('/posts/status'))return {posts:[{record_id:7,downloaded:saved,queued:!saved}]};
+  const params=new URL(url,'https://example.test').searchParams;
+  assert.equal(params.get('download_state'),'not_downloaded');
+  assert.equal(params.get('filter'),'blue_hair');
+  if(url.includes('/posts/count'))return {total:saved?0:1,total_pages:1};
+  return {posts:saved?[]:[{record_id:7}],more_on_page:false,has_next:false};
+ });
+ rt.run("$('download-filter').value='not_downloaded'; $('filter').value='blue_hair'");
+ await rt.run('loadPosts()');await flush();
+ assert.ok(calls[0].includes('/posts/page'));
+ assert.equal(rt.context.current.length,1);
+ assert.match(rt.nodes.get('browse-total').textContent,/1 matching results/);
+ saved=true;
+ await rt.run('refreshVisiblePostStatus()');await flush();
+ assert.equal(rt.context.current.length,0);
+ assert.match(rt.nodes.get('browse-total').textContent,/0 matching results/);
+ assert.equal(calls.filter(url=>url.includes('/posts/count')).length,2);
+}
 async function testSectionsLoadIndependently(){
  const calls=[];
  // The total never answers, yet the grid still renders and the load completes.
@@ -200,5 +258,7 @@ async function testLibraryRefreshPreservesSearchAndCount(){
  await testTagCountAfterRender();
  await testFailedPageWaitsForManualRetry();
  await testLibraryRefreshPreservesSearchAndCount();
- console.log('PASS: preview handling, independent page/count loading, library refresh isolation, cancellation, and manual retry after failure');
+ await testCollectionDownloadStatus();
+ await testDownloadFilterUpdatesResultsAndCounts();
+ console.log('PASS: preview handling, independent page/count loading, collection download status, library refresh isolation, cancellation, and manual retry after failure');
 })().catch(error=>{console.error(error);process.exitCode=1});

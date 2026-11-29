@@ -46,9 +46,27 @@ def fast_page_query(ids, sort, limit, offset):
 PAGE_LIMIT_MS = 20000
 COUNT_LIMIT_MS = 100000
 
-STATUS_COLUMNS = """,
-              EXISTS(SELECT 1 FROM post_media saved_media JOIN media_files saved_link ON saved_link.media_id=saved_media.id JOIN file_locations saved_location ON saved_location.file_id=saved_link.file_id WHERE saved_media.post_id=p.id AND saved_location.status='present') AS downloaded,
+def downloaded_post(post_id):
+    return f"""EXISTS(SELECT 1 FROM post_media saved_media
+              JOIN media_files saved_link ON saved_link.media_id=saved_media.id
+              JOIN file_locations saved_location ON saved_location.file_id=saved_link.file_id
+              WHERE saved_media.post_id={post_id} AND saved_location.status='present')"""
+
+
+STATUS_COLUMNS = f""",
+              {downloaded_post('p.id')} AS downloaded,
               EXISTS(SELECT 1 FROM jobs j WHERE j.kind='download' AND j.status IN ('queued','running') AND j.download_post_id=p.id) AS queued"""
+
+
+def download_filter():
+    state = request.args.get('download_state', 'all')
+    if state == 'all':
+        return ''
+    if state == 'downloaded':
+        return ' AND ' + downloaded_post('ro.post_id')
+    if state == 'not_downloaded':
+        return ' AND NOT ' + downloaded_post('ro.post_id')
+    raise ValueError('Choose a supported download state.')
 
 
 def browse_args(positive):
@@ -62,7 +80,7 @@ def browse_args(positive):
     if sort not in SORT_FIELDS:
         raise ValueError('Choose a supported result sort order.')
     return dict(page=positive(request.args.get('page', 1), 1000000), per_page=per_page, chunk_size=chunk_size,
-                chunk_offset=chunk_offset, term=request.args.get('filter', '').strip(), sort=sort,
+                chunk_offset=chunk_offset, term=request.args.get('filter', '').strip(), sort=sort, download_filter=download_filter(),
                 direction='ASC' if sort in ('post_oldest','added_oldest') else 'DESC')
 
 
@@ -91,13 +109,18 @@ def search_response(app, operation, keepalive):
                     headers={'Cache-Control':'no-store, no-transform', 'X-Saved-Tag-Stream':'1'})
 
 
-def build_filter(db, ids, term, *, scoped_page=None, wait_for_result=False):
+def build_filter(db, ids, term, *, download_filter='', scoped_page=None, wait_for_result=False):
     """SQL for the result_order rows a saved-result filter keeps; (None, None, None) when unfiltered."""
-    if not term:
-        return None, None, None
     slots = ','.join('?' for _ in ids)
+    if not term:
+        if not download_filter:
+            return None, None, None
+        page = scoped_page('', download_filter, []) if scoped_page else None
+        if page is not None:
+            return (*page, None)
+        return f'SELECT ro.* FROM result_order ro WHERE ro.search_id IN ({slots}){download_filter}', ids, None
     if term[:3].casefold() == 'id:':
-        return ('SELECT ro.* FROM result_order ro JOIN posts p ON p.id=ro.post_id WHERE ro.search_id IN ('+slots+') AND p.remote_id=?',
+        return ('SELECT ro.* FROM result_order ro JOIN posts p ON p.id=ro.post_id WHERE ro.search_id IN ('+slots+') AND p.remote_id=?'+download_filter,
                 [*ids,term[3:].strip()], None)
     if term[:4].casefold() == 'job:':
         number = term[4:].strip()
@@ -109,9 +132,10 @@ def build_filter(db, ids, term, *, scoped_page=None, wait_for_result=False):
             LEFT JOIN posts p ON p.id=j.download_post_id
             WHERE j.id=? AND j.kind='download' AND j.search_id IN ("""+slots+")",(int(number),*ids)).fetchone()
         if job and job['download_post_id']:
-            return 'SELECT * FROM result_order WHERE search_id=? AND post_id=?', [job['search_id'],job['download_post_id']], job
+            return 'SELECT ro.* FROM result_order ro WHERE ro.search_id=? AND ro.post_id=?'+download_filter, [job['search_id'],job['download_post_id']], job
         return 'SELECT * FROM result_order WHERE 1=0', [], job
-    sql, params = tag_index.filter_query(db,ids,term,scoped_page=scoped_page,wait_for_result=wait_for_result)
+    sql, params = tag_index.filter_query(db,ids,term,scoped_page=scoped_page,wait_for_result=wait_for_result,
+                                        post_predicate=download_filter)
     return sql, params, None
 
 
@@ -157,7 +181,7 @@ def fetch_results_page(db, ids, args, limit, offset, *, wait_for_result=False):
         return None
 
     filtered_sql, filtered_params, job = build_filter(
-        db, ids, args['term'], scoped_page=scoped_page if window <= MAX_SCOPED_WINDOW else None,
+        db, ids, args['term'], download_filter=args['download_filter'], scoped_page=scoped_page if window <= MAX_SCOPED_WINDOW else None,
         wait_for_result=wait_for_result)
     read_args = dict(ids=ids,args=args,limit=limit,offset=offset,with_status=False)
     remaining_ms = None if wait_for_result else PAGE_LIMIT_MS
@@ -203,6 +227,20 @@ def build_posts(db, rows, get_source, with_status):
 def register_browse_routes(app, *, database, scoped_searches, get_source, positive, tag_database=None):
     tag_database = tag_database or database
 
+    @app.get('/api/collections/<int:gid>/download-status')
+    def collection_download_status(gid):
+        with database() as db:
+            searches = scoped_searches(db, gid=gid)
+            ids = [search['id'] for search in searches]
+            slots = ','.join('?' for _ in ids)
+            row = db.execute(f"""SELECT /*+ MAX_EXECUTION_TIME({COUNT_LIMIT_MS}) */
+                COUNT(DISTINCT m.post_id) AS total,
+                COUNT(DISTINCT CASE WHEN {downloaded_post('m.post_id')} THEN m.post_id END) AS downloaded,
+                MIN(s.complete) AS exhausted
+                FROM searches s LEFT JOIN matches m ON m.search_id=s.id
+                WHERE s.id IN ({slots}) AND s.deleted_at IS NULL""", ids).fetchone()
+        return jsonify(total=row['total'], downloaded=row['downloaded'], exhausted=bool(row['exhausted']))
+
     @app.get('/api/collections/<int:gid>/posts/page')
     @app.get('/api/searches/<int:sid>/posts/page')
     def posts_page(sid=None, gid=None):
@@ -232,11 +270,12 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
         per_page = positive(request.args.get('per_page', 48), 500)
         term = request.args.get('filter', '').strip()
         wait_for_result = is_saved_tag_filter(term)
+        download_predicate = download_filter()
 
         def read():
             with (tag_database if wait_for_result else database)() as db:
                 ids = [row['id'] for row in scoped_searches(db,sid,gid)]
-                filtered_sql, filtered_params, _ = build_filter(db,ids,term,wait_for_result=wait_for_result)
+                filtered_sql, filtered_params, _ = build_filter(db,ids,term,download_filter=download_predicate,wait_for_result=wait_for_result)
                 if filtered_sql is None:
                     total = db.execute('SELECT COALESCE(sum(total),0) FROM search_counts WHERE search_id IN ('+
                                        ','.join('?' for _ in ids)+')',ids).fetchone()[0]
@@ -257,7 +296,7 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
         page_limit = min(args['chunk_size'],per_page-args['chunk_offset'])
         with database() as db:
             ids = [row['id'] for row in scoped_searches(db,sid,gid)]
-            filtered_sql, filtered_params, lookup_job = build_filter(db,ids,args['term'])
+            filtered_sql, filtered_params, lookup_job = build_filter(db,ids,args['term'],download_filter=args['download_filter'])
             if filtered_sql is None:
                 total = db.execute('SELECT COALESCE(sum(total),0) FROM search_counts WHERE search_id IN ('+
                                    ','.join('?' for _ in ids)+')',ids).fetchone()[0]
@@ -302,8 +341,8 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
             if not ids:
                 return jsonify(posts=[])
             search_ids = [s['id'] for s in searches]
-            rows = db.execute("""SELECT p.id AS record_id,
-              EXISTS(SELECT 1 FROM post_media saved_media JOIN media_files saved_link ON saved_link.media_id=saved_media.id JOIN file_locations saved_location ON saved_location.file_id=saved_link.file_id WHERE saved_media.post_id=p.id AND saved_location.status='present') AS downloaded,
+            rows = db.execute(f"""SELECT p.id AS record_id,
+              {downloaded_post('p.id')} AS downloaded,
               EXISTS(SELECT 1 FROM jobs j WHERE j.kind='download'
                 AND j.status IN ('queued','running') AND j.download_post_id=p.id) AS queued
               FROM posts p JOIN matches m ON m.post_id=p.id WHERE m.search_id IN ("""+

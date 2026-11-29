@@ -123,6 +123,44 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(result['sources'][1]['enabled'])
 
 
+class CollectionDownloadStatusTests(unittest.TestCase):
+    def test_counts_distinct_saved_posts_with_present_files_across_sites(self):
+        module = route_module('browse_api')
+        app = Registrar()
+        db = sqlite3.connect(':memory:')
+        db.row_factory = sqlite3.Row
+        self.addCleanup(db.close)
+        db.executescript("""
+          CREATE TABLE searches(id,complete,deleted_at);
+          CREATE TABLE matches(search_id,post_id);
+          CREATE TABLE post_media(id,post_id);
+          CREATE TABLE media_files(media_id,file_id);
+          CREATE TABLE file_locations(file_id,status);
+          INSERT INTO searches VALUES (7,1,NULL),(8,0,NULL),(9,1,'deleted'),(99,1,NULL);
+          INSERT INTO matches VALUES (7,1),(7,2),(8,1),(8,3),(9,4),(99,5);
+          INSERT INTO post_media VALUES (11,1),(12,2),(13,3),(14,4),(15,5);
+          INSERT INTO media_files VALUES (11,21),(12,22),(13,23),(14,24),(15,25);
+          INSERT INTO file_locations VALUES (21,'present'),(21,'present'),(23,'missing'),(24,'present'),(25,'present');
+        """)
+
+        @contextmanager
+        def database():
+            yield db
+
+        module.register_browse_routes(app, database=database,
+            scoped_searches=lambda db, gid: [dict(id=7), dict(id=8), dict(id=9)],
+            get_source=None, positive=None)
+        check = app.routes['GET', '/api/collections/<int:gid>/download-status']
+        self.assertEqual(check(gid=1), dict(total=3, downloaded=1, exhausted=False))
+        db.executescript("""
+          INSERT INTO file_locations VALUES (22,'present'),(23,'present');
+          UPDATE searches SET complete=1 WHERE id=8;
+        """)
+        self.assertEqual(check(gid=1), dict(total=3, downloaded=3, exhausted=True))
+        db.execute('DELETE FROM matches WHERE search_id IN (7,8)')
+        self.assertEqual(check(gid=1), dict(total=0, downloaded=0, exhausted=True))
+
+
 class BrowseTests(unittest.TestCase):
     def setUp(self):
         self.module=route_module('browse_api');self.app=Registrar()
@@ -280,6 +318,61 @@ class BrowseFilterTests(BrowseTests):
         for _ in self.each_route():
             self.assertEqual(self.endpoint('/count',filter='blue_hair')['total'],2)
             self.assertEqual(self.endpoint('/count',filter='purple_hair')['total'],0)
+
+    def test_download_filter_applies_before_pagination_and_in_counts(self):
+        self.db.execute("INSERT INTO post_media VALUES (13,3)")
+        self.db.execute("INSERT INTO media_files VALUES (13,23)")
+        self.db.execute("INSERT INTO file_locations VALUES (23,'missing')")
+        self.db.execute("INSERT INTO file_locations VALUES (22,'present')")
+        for mode, expected in (('downloaded', [2]), ('not_downloaded', [3, 1]), ('all', [3, 2, 1])):
+            args = dict(download_state=mode, per_page=1)
+            self.assertEqual(self.endpoint('/count', **args)['total'], len(expected))
+            self.assertEqual(self.browse(**args)['total'], len(expected))
+            for index, post_id in enumerate(expected):
+                result = self.endpoint('/page', page=index+1, **args)
+                self.assertEqual([p['record_id'] for p in result['posts']], [post_id])
+                self.assertEqual(result['has_next'], index+1 < len(expected))
+        for suffix in ('', '/page', '/count'):
+            with self.assertRaisesRegex(ValueError, 'supported download state'):
+                self.endpoint(suffix, download_state='invalid')
+
+    def test_download_filter_combines_with_tags_in_each_query_plan(self):
+        for _ in self.each_route():
+            for mode, expected in (('downloaded', [2]), ('not_downloaded', [1])):
+                args = dict(filter='blue_hair', download_state=mode, per_page=1)
+                self.assertEqual(self.endpoint('/count', **args)['total'], 1)
+                for sort in self.module.SORT_FIELDS:
+                    fast = self.endpoint('/page', sort=sort, **args)
+                    with patch.object(self.module, 'MAX_SCOPED_WINDOW', 0):
+                        full = self.endpoint('/page', sort=sort, **args)
+                    self.assertEqual(fast, full)
+                    self.assertEqual([p['record_id'] for p in full['posts']], expected)
+                    self.assertFalse(full['has_next'])
+
+    def test_download_filter_combines_with_id_and_job_lookups(self):
+        self.db.executescript('''
+          CREATE TABLE posts(id,remote_id,post_url);
+          CREATE TABLE searches(id,tags,source_id);
+          CREATE TABLE sources(id,name);
+          ALTER TABLE jobs ADD COLUMN id;
+          ALTER TABLE jobs ADD COLUMN message;
+          ALTER TABLE jobs ADD COLUMN created;
+          ALTER TABLE jobs ADD COLUMN search_id;
+          INSERT INTO posts VALUES (2,'200',''), (3,'300','');
+          INSERT INTO searches VALUES (8,'fixture',1);
+          INSERT INTO sources VALUES (1,'Fixture');
+          UPDATE jobs SET id=10,search_id=8 WHERE download_post_id=3;
+        ''')
+        for term, matching_mode, excluded_mode, post_id in (
+            ('id:200', 'downloaded', 'not_downloaded', 2),
+            ('job:10', 'not_downloaded', 'downloaded', 3),
+        ):
+            matched = dict(filter=term, download_state=matching_mode)
+            excluded = dict(filter=term, download_state=excluded_mode)
+            self.assertEqual([p['record_id'] for p in self.endpoint('/page', **matched)['posts']], [post_id])
+            self.assertEqual(self.endpoint('/count', **matched)['total'], 1)
+            self.assertEqual(self.endpoint('/page', **excluded)['posts'], [])
+            self.assertEqual(self.endpoint('/count', **excluded)['total'], 0)
 
     def test_filtered_page_matches_through_every_route(self):
         for _ in self.each_route():

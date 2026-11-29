@@ -1,5 +1,17 @@
 # Project status
 
+## Saved-results download filter (November 28, 2026)
+
+- The saved-results toolbar offers **All posts**, **Downloaded**, and **Not downloaded** for collections and individual site searches. The filter combines with tags and ID or job lookups, and applies before pagination and counting. Posts count as downloaded when they have a file location recorded as present. Queued posts without a saved file remain in **Not downloaded**.
+- Visible posts that cease to match are removed and the page refills. **Go** reloads the filtered page and its total to pick up new matches. **Download all saved** continues to act on the entire selected collection or site search.
+- Python compilation, 36 unit tests, JavaScript syntax and behavior checks, Compose validation, and a clean Docker build passed. An isolated MySQL 8.0.46 fixture verified 12 page statements and six count statements. The image on `linux-docker` is `booru-downloader:download-state-filter` (`sha256:b806f30e5ea37e581a6183e01e33bac9a1f149b4a82ea8a76069459c759b982a`). Production deployment is pending. No schema change is required.
+
+## Collection download completion (November 28, 2026)
+
+- **Check downloads** beside **Download all saved** shows the downloaded and remaining post counts across the selected collection. A nonempty collection shows **Fully downloaded** when every saved post has a file location recorded as present and every included site search is exhausted. If discovery is unfinished, the check can report **All saved posts downloaded**. The result shows the time of the check and is independent of the current filter and page.
+- The on-demand check uses the same file records as the post cards and performs no storage scan. Python compilation, 33 unit tests, JavaScript syntax and behavior checks, Compose validation, and a clean Docker build passed. The translated count matched expected results in an isolated MySQL 8.0.46 fixture, including a collection with 430,003 posts.
+- The image on `linux-docker` is `booru-downloader:collection-download-status` (`sha256:ed9bc9f77248d9899ae69b7e3c102d4e9a91bd26717dbcf85a45cc52afcb1a86`). Production deployment is pending. No schema change is required.
+
 ## Saved-tag requests wait for completion (November 28, 2026)
 
 - The saved-tag page and count endpoints wait for tag expansion and the full MySQL read without a query or database socket deadline. The optional posting estimate and quick first-page probe still have short budgets and fall back when those expire. Page results render before the exact count starts. Explicit navigation can still cancel the browser's wait.
