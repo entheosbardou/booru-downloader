@@ -806,16 +806,23 @@ def failures():
     page = positive(request.args.get('page', 1), 1000000)
     size = positive(request.args.get('per_page', 20), 100)
     export_all = request.args.get('all') == '1'
+    kind = request.args.get('kind', '')
+    if kind not in ('', 'download', 'crawl'):
+        raise ValueError('Choose downloads, crawls, or all failures.')
+    scope = "FROM jobs j JOIN searches s ON s.id=j.search_id WHERE j.status='error' AND s.deleted_at IS NULL"
+    if kind:
+        scope += ' AND j.kind=?'
+    params = (kind,) if kind else ()
     with database() as db:
-        total = db.execute("SELECT count(*) FROM jobs j JOIN searches s ON s.id=j.search_id WHERE j.status='error' AND s.deleted_at IS NULL").fetchone()[0]
+        total = db.execute("SELECT count(*) " + scope, params).fetchone()[0]
         pages = max(1, (total + size - 1) // size)
         page = min(page, pages)
         query = """SELECT j.id,j.kind,j.search_id,j.message,j.created,s.source_id,s.tags,
           j.download_post_id AS post_record_id,
           CASE WHEN j.kind='download' THEN (SELECT remote_id FROM posts WHERE id=j.download_post_id) END AS post_id
-          FROM jobs j JOIN searches s ON s.id=j.search_id WHERE j.status='error' AND s.deleted_at IS NULL
-          ORDER BY j.id DESC"""
-        rows = db.execute(query if export_all else query + ' LIMIT ? OFFSET ?', () if export_all else (size, (page-1)*size)).fetchall()
+          """ + scope + " ORDER BY j.id DESC"
+        rows = db.execute(query if export_all else query + ' LIMIT ? OFFSET ?',
+                          params if export_all else (*params, size, (page-1)*size)).fetchall()
         result = []
         clients = {}
         for row in rows:

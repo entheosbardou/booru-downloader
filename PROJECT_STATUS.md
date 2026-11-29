@@ -1,5 +1,11 @@
 # Project status
 
+## Activity counts for large queues (November 29, 2026)
+
+- Activity shows separate download and crawl counters, progress bars, queues, and recent history. The server counts all jobs for active searches by type and status. The browser loads up to 40 queue entries and 20 recent entries per type. Failures and their JSON export can be filtered by type.
+- An isolated MySQL 8.0.46 fixture with 250,000 queued downloads verified the exact totals, independent pagination, and filtered failure endpoints. The first page returned 63 rows in 1.13 seconds (14,516 bytes). The final download page took 3.58 seconds. Python compilation, 39 unit tests, JavaScript syntax and behavior checks, Compose validation, and a clean build passed.
+- The candidate image on `linux-docker` is `booru-downloader:paged-activity` (`sha256:18ee5417b977ac7e338d15f9d13ce37ceca2eec27a249cf5ee591e1dfac3e245`). Production remains on revision `0fdd968`. No schema change is required.
+
 ## Downloaded cards in large collections (November 28, 2026)
 
 - Collection 88 held 1,100,576 saved posts. Its unfiltered first page returned 48 cards, while **Downloaded** failed with HTTP 500 after 17.7 seconds when MySQL interrupted the page query.

@@ -18,32 +18,54 @@ function setBusyControls(){const found=activeSearch(),busy=found?.busy,runnable=
 const expandedCollections=new Set();
 function renderLibrary(){const root=$('search-list');root.replaceChildren();if(!state.collections?.length){root.append(el('p','No searches yet.','muted'));return}for(const group of state.collections){const key='g-'+group.id,wrapper=el('div',undefined,'collection-group'),row=el('div',undefined,'library-row'),toggle=el('button',expandedCollections.has(group.id)?'▾':'▸','group-toggle');toggle.setAttribute('aria-label',`Toggle sites for ${group.display_name||group.tags}`);toggle.setAttribute('aria-expanded',String(expandedCollections.has(group.id)));toggle.onclick=()=>{expandedCollections.has(group.id)?expandedCollections.delete(group.id):expandedCollections.add(group.id);renderLibrary()};const button=el('button',group.display_name||group.tags,'saved'+(active===key?' active':''));button.append(el('small',`${group.count.toLocaleString()} saved · ${group.children.length} sites · ${group.exhausted} exhausted`));button.onclick=()=>choose(key);const remove=el('button','Delete','delete-search');remove.setAttribute('aria-label',`Delete collection ${group.display_name||group.tags}`);remove.onclick=()=>deleteSearch(key);row.append(toggle,button,remove);wrapper.append(row);if(expandedCollections.has(group.id)){const children=el('div',undefined,'library-children');for(const id of group.children){const child=state.searches.find(s=>s.id===id);if(!child)continue;const item=el('div',undefined,'library-row'),button=el('button',child.site_name,'saved'+(active===id?' active':''));button.append(el('small',`${child.count.toLocaleString()} saved · ${child.complete?'Exhausted':child.busy?'Searching':child.last_crawl?.status==='error'?'Search failed':!child.enabled?'Disabled':'More results available'}`));button.onclick=()=>choose(id);const remove=el('button','Delete','delete-search');remove.setAttribute('aria-label',`Delete site search ${child.site_name}`);remove.onclick=()=>deleteSearch(id);item.append(button,remove);children.append(item)}wrapper.append(children)}root.append(wrapper)}}
 function renderPosts(){const grid=$('grid'),signature=visiblePostSignature(current,$('previews').checked);if(current.length&&grid.dataset.postSignature===signature){refreshPostCardStates(grid,current,selected,state.settings.default_path);return}const previousCount=grid.children.length,append=current.length>previousCount&&previousCount>0&&grid.dataset.postSignature===visiblePostSignature(current.slice(0,previousCount),$('previews').checked);grid.dataset.postSignature=current.length?signature:'';if(append)refreshPostCardStates(grid,current,selected,state.settings.default_path);else grid.replaceChildren();if(!current.length){const empty=el('div',undefined,'empty'),found=activeSearch(),children=found?.children?state.searches.filter(s=>found.children.includes(s.id)):found?[found]:[],failed=children.filter(s=>s.last_crawl?.status==='error'),busy=children.some(s=>s.busy);empty.append(el('strong',failed.length?'Some sites could not be searched':busy?'Search still in progress':'No matching results'),el('p',failed.length?'An API failure is different from zero matches. See the site errors below or expand Activity.':busy?'Results will appear as queued sites finish.':downloadFilter()!=='all'?'Try a different download status or tag filter.':'Each site uses its own tags and filters. Try another tag or clear the local filter.'));for(const child of failed)empty.append(el('p',child.site_name+': '+child.last_crawl.message));grid.append(empty);return}for(const p of (append?current.slice(previousCount):current)){const card=el('article',undefined,'card'),thumb=el('div',undefined,'thumb'),preview=safeURL(p.preview_url,postSource(p)),localPreview=p.downloaded?'/api/posts/'+p.record_id+'/thumbnail':null;card.dataset.recordId=p.record_id;if($('previews').checked&&(localPreview||preview)){const img=el('img');img.src=localPreview||preview;img.alt=`Preview of post ${p.id}`;img.loading='lazy';img.referrerPolicy='no-referrer';img.onerror=()=>{if(localPreview&&img.src.includes('/thumbnail')&&preview){img.src=preview;return}if(!img.dataset.retried){img.dataset.retried='1';enqueuePreviewFallback(img,p.record_id,()=>{thumb.replaceChildren(el('span','PREVIEW UNAVAILABLE'));thumb.title='The source thumbnail could not be loaded. Use View post to check the original.'})}else{thumb.replaceChildren(el('span','PREVIEW UNAVAILABLE'));thumb.title='The source thumbnail could not be loaded. Use View post to check the original.'}};thumb.append(img)}else{thumb.textContent=!$('previews').checked?'PREVIEW HIDDEN':p.preview_url?'INVALID PREVIEW URL':'PREVIEW NOT PROVIDED';if(p.preview_url)thumb.title='Preview URLs must use HTTPS without embedded credentials or a custom port.'};const body=el('div',undefined,'card-body'),top=el('div',undefined,'card-top'),label=el('label'),check=el('input');check.type='checkbox';updatePostSelection(check,p,selected);check.onchange=()=>{check.checked?selected.set(p.record_id,canQueuePost(p)):selected.delete(p.record_id);setBusyControls()};label.append(check,el('span',`#${p.id}`));top.append(label,el('span',(postSource(p)?.rating_labels||{})[p.rating]||p.rating,'badge'+(p.rating===postSource(p)?.safe_rating?' safe':'')));if(p.downloaded)top.append(el('span','Saved','badge done'));const tags=el('p',p.tags||p.metadata_note||'No tags provided','tagline');tags.title=p.tags||p.metadata_note||'';const foot=el('div',undefined,'card-foot'),link=el('a','View post ↗');link.href=p.post_url;link.target='_blank';link.rel='noopener noreferrer';foot.append(el('span',`${p.width} × ${p.height}`),link);const download=el('button',p.queued?'Queued':p.downloaded?'Open saved file':'Download','entry-download');download.disabled=p.queued||(!p.downloaded&&!state.settings.default_path);download.onclick=()=>p.downloaded?window.open(`/api/posts/${p.record_id}/file`,'_blank','noopener'):queueDownloads([p.record_id]);const skip=el('button','Skip post','entry-skip');skip.title='Skip this post and delete its downloaded files';skip.onclick=()=>skipPost(p.record_id);body.append(el('small',p.site_name||'','muted'),top,tags,foot,download,skip);card.append(thumb,body);grid.append(card)}}
+const activityKinds = ['download', 'crawl'];
+const activityPage = {download: 1, crawl: 1};
+
 function renderJobs() {
     const counts = state.activity || {};
-    const finished = (counts.done || 0) + (counts.error || 0) + (counts.stopped || 0);
-    const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
     $('clear-queue').disabled = !counts.queued;
     $('clear-completed').disabled = !counts.done;
     $('clear-errors').disabled = !(counts.error || counts.stopped);
     $('retry-failed').disabled = !counts.error;
     $('restart-stopped').disabled = !counts.stopped;
+    $('stop-downloads').disabled = !(state.activity_by_kind.download.running || state.activity_by_kind.download.queued);
 
-    const parts = total ? [`${finished.toLocaleString()} / ${total.toLocaleString()} tasks finished`] : ['No activity yet'];
+    for (const kind of activityKinds) {
+        const paging = state.activity_pages[kind];
+        activityPage[kind] = paging.page;
+        $(kind + '-queue-page').textContent = `Page ${paging.page.toLocaleString()} of ${paging.total_pages.toLocaleString()}`;
+        $(kind + '-queue-previous').disabled = paging.page <= 1;
+        $(kind + '-queue-next').disabled = paging.page >= paging.total_pages;
+        $(kind + '-queue-nav').classList.toggle('hidden', paging.total_pages <= 1);
+        renderActivitySummary(kind, state.activity_by_kind[kind]);
+        renderJobList(kind, state.jobs.filter(job => job.kind === kind));
+    }
+}
+
+function renderActivitySummary(kind, counts) {
+    const finished = (counts.done || 0) + (counts.error || 0) + (counts.stopped || 0);
+    const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+    const parts = total ? [`${finished.toLocaleString()} / ${total.toLocaleString()} finished`] : ['No activity'];
     if (counts.running) parts.push(`${counts.running.toLocaleString()} running`);
     if (counts.queued) parts.push(`${counts.queued.toLocaleString()} queued`);
     if (counts.error) parts.push(`${counts.error.toLocaleString()} failed`);
     if (counts.stopped) parts.push(`${counts.stopped.toLocaleString()} stopped`);
-    $('activity-summary').textContent = parts.join(' · ');
-    $('activity-progress').max = total || 1;
-    $('activity-progress').value = finished;
+    const summary = $(kind + '-activity-summary');
+    const text = parts.join(' · ');
+    if (summary.textContent !== text) summary.textContent = text;
+    const progress = $(kind + '-activity-progress');
+    progress.max = total || 1;
+    progress.value = finished;
+}
 
-    const root = $('jobs');
-    const signature = JSON.stringify(state.jobs);
+function renderJobList(kind, jobs) {
+    const root = $(kind + '-jobs');
+    const signature = JSON.stringify(jobs);
     if (root.dataset.jobSignature === signature) return;
     const scroll = root.scrollTop;
     const queue = document.createDocumentFragment();
     const history = document.createDocumentFragment();
-    for (const job of state.jobs) {
+    for (const job of jobs) {
         const pending = job.status === 'queued' || job.status === 'running';
         const failedPost = job.kind === 'download' && job.status === 'error' && job.post_url;
         const row = el(failedPost ? 'a' : 'div', undefined, failedPost ? 'job failed-download' : 'job');
@@ -56,7 +78,7 @@ function renderJobs() {
             row.setAttribute('aria-label', `Failed download #${job.id}: open original post #${job.post_id}`);
         }
         details.append(
-            el('span', `${job.site_name || ''} · ${job.kind === 'crawl' ? 'Search' : 'Download'} #${job.id} · ${job.progress}/${job.total}`),
+            el('span', `${job.site_name || ''} · #${job.id} · ${job.progress}/${job.total}`),
             el('small', job.message || 'Waiting in queue')
         );
         if (failedPost) details.append(el('small', `Open post #${job.post_id} ↗`, 'post-link'));
@@ -260,20 +282,52 @@ $('site-add-form').onsubmit=async event=>{event.preventDefault();try{const body=
 $('site-remove').onclick=async()=>{const id=editingSite;if(!id)return;const result=await action(()=>api(`/sources/${id}/remove`,{}));if(!result)return;chosenSites.delete(id);const first=state.sources[0];$('site-edit-select').value=first?.id||'';editSite(first?.id||null);toast('Site removed from active use. Historical searches, posts, and file records remain. Operational settings and credentials were removed.')} ;
 $('site-test').onclick=async()=>{const button=$('site-test');button.disabled=true;$('site-test-result').textContent='Checking saved connection…';try{const result=await api(`/sources/${editingSite}/test`,{});$('site-test-result').textContent=result.message;await refresh();editSite(editingSite)}catch(e){$('site-test-result').textContent=e.message}finally{button.disabled=false}};
 let failurePage=1,failurePages=1,failureKey='',failureRequest=0;
-async function exportFailures(){const button=$('export-failures');button.disabled=true;try{const data=await api('/jobs/failures?all=1');const blob=new Blob([JSON.stringify(data.failures,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=el('a');link.href=url;link.download=`booru-failures-${new Date().toISOString().slice(0,10)}.json`;link.click();URL.revokeObjectURL(url);toast(`Exported ${data.total.toLocaleString()} failures.`)}catch(e){toast(e.message,true)}finally{button.disabled=false}}
+async function exportFailures(){const button=$('export-failures');button.disabled=true;try{const data=await api(`/jobs/failures?all=1&kind=${$('failure-kind').value}`);const blob=new Blob([JSON.stringify(data.failures,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=el('a');link.href=url;link.download=`booru-failures-${new Date().toISOString().slice(0,10)}.json`;link.click();URL.revokeObjectURL(url);toast(`Exported ${data.total.toLocaleString()} failures.`)}catch(e){toast(e.message,true)}finally{button.disabled=false}}
 $('export-failures').onclick=exportFailures;
-async function refreshFailures(force=false){const key=JSON.stringify([state.activity?.error,state.download_revision,failurePage]);if(!force&&key===failureKey)return;failureKey=key;const request=++failureRequest;try{const data=await api(`/jobs/failures?page=${failurePage}&per_page=20`);if(request!==failureRequest)return;failurePage=data.page;failurePages=data.total_pages;$('failure-total').textContent=`(${data.total.toLocaleString()})`;$('failures-page').textContent=`Page ${failurePage} of ${failurePages}`;$('failures-previous').disabled=failurePage<=1;$('failures-next').disabled=failurePage>=failurePages;const root=$('failure-list'),scroll=root.scrollTop;root.replaceChildren();if(!data.failures.length)root.append(el('p','No failures.','muted'));for(const job of data.failures){const row=el('div',undefined,'job'),details=el('div',undefined,'details');details.append(el('strong',`${job.site_name} · ${job.kind==='crawl'?'Search':'Download'} #${job.id}`),el('small',job.tags),el('small',job.message||'Failed'));if(job.post_url){const link=el('a',`Open post #${job.post_id} ↗`);link.href=job.post_url;link.target='_blank';link.rel='noopener noreferrer';details.append(link)}const retry=el('button','Retry');retry.setAttribute('aria-label',`Retry failure ${job.id}`);retry.onclick=async()=>{retry.disabled=true;await action(()=>api(`/jobs/${job.id}/retry`,{}),retryMessage);await refreshFailures(true)};const clear=el('button','Clear');clear.setAttribute('aria-label',`Clear failure ${job.id}`);clear.onclick=async()=>{clear.disabled=true;await action(()=>api(`/jobs/${job.id}/clear-error`,{}));await refreshFailures(true)};row.append(details,retry,clear);if(job.kind==='download'&&job.post_record_id){const skip=el('button','Skip post');skip.setAttribute('aria-label',`Skip post from failure ${job.id}`);skip.onclick=()=>skipPost(job.post_record_id);row.append(skip)}root.append(row)}root.scrollTop=scroll}catch(e){failureKey='';throw e}}
+async function refreshFailures(force=false){const kind=$('failure-kind').value;const key=JSON.stringify([kind,state.activity_by_kind?.download.error,state.activity_by_kind?.crawl.error,state.download_revision,failurePage]);if(!force&&key===failureKey)return;failureKey=key;const request=++failureRequest;try{const data=await api(`/jobs/failures?page=${failurePage}&per_page=20&kind=${kind}`);if(request!==failureRequest)return;failurePage=data.page;failurePages=data.total_pages;$('failure-total').textContent=`(${data.total.toLocaleString()})`;$('failures-page').textContent=`Page ${failurePage} of ${failurePages}`;$('failures-previous').disabled=failurePage<=1;$('failures-next').disabled=failurePage>=failurePages;const root=$('failure-list'),scroll=root.scrollTop;root.replaceChildren();if(!data.failures.length)root.append(el('p','No failures.','muted'));for(const job of data.failures){const row=el('div',undefined,'job'),details=el('div',undefined,'details');details.append(el('strong',`${job.site_name} · ${job.kind==='crawl'?'Search':'Download'} #${job.id}`),el('small',job.tags),el('small',job.message||'Failed'));if(job.post_url){const link=el('a',`Open post #${job.post_id} ↗`);link.href=job.post_url;link.target='_blank';link.rel='noopener noreferrer';details.append(link)}const retry=el('button','Retry');retry.setAttribute('aria-label',`Retry failure ${job.id}`);retry.onclick=async()=>{retry.disabled=true;await action(()=>api(`/jobs/${job.id}/retry`,{}),retryMessage);await refreshFailures(true)};const clear=el('button','Clear');clear.setAttribute('aria-label',`Clear failure ${job.id}`);clear.onclick=async()=>{clear.disabled=true;await action(()=>api(`/jobs/${job.id}/clear-error`,{}));await refreshFailures(true)};row.append(details,retry,clear);if(job.kind==='download'&&job.post_record_id){const skip=el('button','Skip post');skip.setAttribute('aria-label',`Skip post from failure ${job.id}`);skip.onclick=()=>skipPost(job.post_record_id);row.append(skip)}root.append(row)}root.scrollTop=scroll}catch(e){failureKey='';throw e}}
+$('failure-kind').onchange=()=>{failurePage=1;$('failure-list').scrollTop=0;refreshFailures(true).catch(e=>toast(e.message,true))};
 $('failures-previous').onclick=()=>{failurePage=Math.max(1,failurePage-1);$('failure-list').scrollTop=0;refreshFailures(true).catch(e=>toast(e.message,true))};
 $('failures-next').onclick=()=>{failurePage=Math.min(failurePages,failurePage+1);$('failure-list').scrollTop=0;refreshFailures(true).catch(e=>toast(e.message,true))};
 async function pollState(){await refresh();setTimeout(pollState,3500)}
+let activityRequest;
+async function refreshActivity(){
+ const path=`/activity?paged=1&download_page=${activityPage.download}&crawl_page=${activityPage.crawl}`;
+ if(activityRequest?.path===path)return activityRequest.pending;
+ activityRequest?.controller.abort();
+ const request={path,controller:new AbortController()};
+ activityRequest=request;
+ request.pending=(async()=>{
+  try{
+   const data=await api(path,undefined,{signal:request.controller.signal});
+   if(activityRequest!==request)return;
+   const previousRevision=JSON.stringify(state.download_revision);
+   Object.assign(state,data);
+   renderJobs();
+   $('activity-status').textContent='';
+   refreshFailures().catch(()=>{$('failure-total').textContent='(unavailable)'});
+   if(!pageLoading&&previousRevision!==JSON.stringify(state.download_revision))refreshVisiblePostStatus().catch(error=>toast(error.message,true));
+  }catch(error){
+   if(activityRequest===request)$('activity-status').textContent='Activity update failed. Retrying…';
+  }finally{
+   if(activityRequest===request)activityRequest=null;
+  }
+ })();
+ return request.pending;
+}
+
+for(const kind of activityKinds){
+ for(const [direction,step] of [['previous',-1],['next',1]]){
+  $(kind+'-queue-'+direction).onclick=()=>{
+   const paging=state.activity_pages[kind];
+   activityPage[kind]=Math.min(paging.total_pages,Math.max(1,activityPage[kind]+step));
+   $(kind+'-jobs').scrollTop=0;
+   refreshActivity();
+  };
+ }
+}
+
 async function pollActivity(){
- try{
-  const previousRevision=JSON.stringify(state.download_revision);
-  Object.assign(state,await api('/activity'));
-  renderJobs();
-  refreshFailures().catch(error=>{$('failure-total').textContent='(unavailable)'});
-  if(!pageLoading&&previousRevision!==JSON.stringify(state.download_revision))refreshVisiblePostStatus().catch(error=>toast(error.message,true));
- }catch(error){$('activity-summary').textContent='Activity unavailable — retrying';}
+ await refreshActivity();
  setTimeout(pollActivity,3500);
 }
 let sitesPending=null;

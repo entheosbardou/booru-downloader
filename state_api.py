@@ -1,16 +1,23 @@
 """Independent library and activity reads; no worker startup side effects."""
+from collections import Counter
+
 from flask import jsonify, request
 from adapters import BooruSource, ADAPTERS
 from library_groups import query_key
 from rate_groups import group
 import tag_index
 
+JOB_KINDS = ('download', 'crawl')
+ACTIVITY_PAGE_SIZE = 40
+RECENT_JOB_LIMIT = 20
+JOB_COLUMNS = """j.id,j.kind,j.search_id,j.status,j.progress,j.total,j.message,j.cancel,s.source_id,
+    CASE WHEN j.kind='download' THEN (SELECT remote_id FROM posts WHERE id=j.download_post_id) END AS post_id"""
+
 
 def register_state_routes(app, *, database, source_client, search_display_name,
                           read_setting, root, progress_guard, transfer_progress):
-    def load_activity(db,clients):
-        jobs = [dict(row) for row in db.execute('''SELECT j.id,j.kind,j.search_id,j.status,j.progress,j.total,j.message,j.cancel,s.source_id,
-          CASE WHEN j.kind='download' THEN (SELECT remote_id FROM posts WHERE id=j.download_post_id) END AS post_id
+    def legacy_jobs(db):
+        return db.execute(f'''SELECT {JOB_COLUMNS}
           FROM jobs j JOIN searches s ON s.id=j.search_id
           JOIN (
             SELECT id FROM jobs WHERE status IN ('queued','running')
@@ -22,21 +29,65 @@ def register_state_routes(app, *, database, source_client, search_display_name,
             ) AS recent_finished
           ) AS visible_jobs ON visible_jobs.id=j.id
           WHERE s.deleted_at IS NULL
-          ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, j.id DESC''')]
+          ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, j.id DESC''')
+
+    def activity_pages(db, counts):
+        queues = {}
+        jobs = []
+        for kind in JOB_KINDS:
+            running = counts[kind].get('running', 0)
+            queued = counts[kind].get('queued', 0)
+            total = running + queued
+            pages = max(1, (total + ACTIVITY_PAGE_SIZE - 1) // ACTIVITY_PAGE_SIZE)
+            page = min(pages, max(1, request.args.get(f'{kind}_page', 1, type=int)))
+            queues[kind] = dict(page=page, total_pages=pages)
+            offset = (page - 1) * ACTIVITY_PAGE_SIZE
+            running_limit = min(ACTIVITY_PAGE_SIZE, max(0, running - offset))
+            # MySQL otherwise sorts the largest download queues before applying LIMIT.
+            job_scope = ('jobs j FORCE INDEX (jobs_status) STRAIGHT_JOIN searches s'
+                         if kind == 'download' and getattr(db, 'is_mysql', False)
+                         else 'jobs j JOIN searches s')
+            for status, limit, skip in (
+                ('running', running_limit, offset),
+                ('queued', min(ACTIVITY_PAGE_SIZE - running_limit, queued), max(0, offset - running)),
+            ):
+                if limit:
+                    jobs.extend(db.execute(f"""SELECT {JOB_COLUMNS}
+                        FROM {job_scope} ON s.id=j.search_id
+                        WHERE j.status=? AND j.kind=? AND s.deleted_at IS NULL
+                        ORDER BY j.id DESC LIMIT ? OFFSET ?""", (status, kind, limit, skip)))
+            if sum(counts[kind].values()) > total:
+                jobs.extend(db.execute(f"""SELECT {JOB_COLUMNS}
+                    FROM jobs j JOIN searches s ON s.id=j.search_id
+                    WHERE j.kind=? AND j.status NOT IN ('queued','running','cleared') AND s.deleted_at IS NULL
+                    ORDER BY j.id DESC LIMIT ?""", (kind, RECENT_JOB_LIMIT)))
+        return jobs, queues
+
+    def load_activity(db, clients, *, paged=False):
+        activity = Counter()
+        by_kind = {kind: {} for kind in JOB_KINDS}
+        job_scope = ('searches s STRAIGHT_JOIN jobs j FORCE INDEX (jobs_search_queue)'
+                     if getattr(db, 'is_mysql', False) else 'searches s JOIN jobs j')
+        for row in db.execute(f"""SELECT j.kind,j.status,COUNT(*) AS count
+          FROM {job_scope} ON j.search_id=s.id
+          WHERE s.deleted_at IS NULL AND j.status!='cleared' GROUP BY j.kind,j.status"""):
+            activity[row['status']] += row['count']
+            by_kind[row['kind']][row['status']] = row['count']
+        rows, queues = activity_pages(db, by_kind) if paged else (legacy_jobs(db), None)
+        jobs = [dict(row) for row in rows]
         with progress_guard:
             for job in jobs:
-                if job['status'] != 'running':
-                    break
-                if job['id'] in transfer_progress:
+                if job['status'] == 'running' and job['id'] in transfer_progress:
                     job['message'] = transfer_progress[job['id']]
         for job in jobs:
             client = clients[job['source_id']]
             job['site_name'] = client.name
             job['post_url'] = client.post_url(job['post_id']) if job['post_id'] else None
         revision = list(db.execute("SELECT (SELECT count(*) FROM file_locations WHERE status='present'), (SELECT max(downloaded_at) FROM file_locations WHERE status='present'), count(*), sum(CASE WHEN kind='download' AND status IN ('queued','running') THEN 1 ELSE 0 END) FROM jobs").fetchone())
-        activity = {row['status']: row['count'] for row in db.execute('''SELECT status,count(*) AS count
-          FROM jobs WHERE status!='cleared' AND search_id IN (SELECT id FROM searches WHERE deleted_at IS NULL) GROUP BY status''')}
-        return dict(jobs=jobs,activity=activity,download_revision=revision)
+        payload = dict(jobs=jobs, activity=dict(activity), download_revision=revision)
+        if paged:
+            payload.update(activity_by_kind=by_kind, activity_pages=queues)
+        return payload
 
 
     def load_sites(db):
@@ -136,6 +187,6 @@ def register_state_routes(app, *, database, source_client, search_display_name,
     def activity_state():
         with database() as db:
             clients = activity_clients(db)
-            return jsonify(load_activity(db,clients))
+            return jsonify(load_activity(db, clients, paged=request.args.get('paged') == '1'))
 
 

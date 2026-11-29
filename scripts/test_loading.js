@@ -30,6 +30,38 @@ function testScriptsInitializeInPageOrder(){
  rt.run("state.collections=[{id:1,count:9,downloaded:6}];active='g-1';renderSelectedResultTotals()");
  assert.equal(node('count').textContent,'9 saved · 6 downloaded · 3 remaining');
 }
+async function testActivityUsesFullCountsAndSeparatePages(){
+ const nodes=new Map(), requests=[], lists={};
+ const node=id=>{
+  if(!nodes.has(id))nodes.set(id,{value:'',options:[],classList:{toggle(){}}});
+  return nodes.get(id);
+ };
+ const rt=runtime({document:{getElementById:node},fetch:()=>new Promise(()=>{})});
+ for(const [,name] of source('index.html').matchAll(/<script src="\/static\/([^"]+)"><\/script>/g))rt.run(source(name));
+ const payload=page=>({
+  activity:{queued:250001,running:10,done:26,error:1},
+  activity_by_kind:{download:{queued:250000,running:10,done:25},crawl:{queued:1,done:1,error:1}},
+  activity_pages:{download:{page,total_pages:6251},crawl:{page:1,total_pages:1}},
+  jobs:[{id:page,kind:'download'},{id:5,kind:'crawl'}]
+ });
+ Object.assign(rt.context,{lists,loadActivityFixture:async path=>{
+  requests.push(path);
+  return payload(path.includes('download_page=2')?2:1);
+ }});
+ rt.run(`renderJobList=(kind,jobs)=>{lists[kind]=jobs};refreshFailures=async()=>{};
+   activityRequest=null;api=loadActivityFixture`);
+ await rt.run('refreshActivity()');
+ assert.equal(node('download-activity-progress').max,250035);
+ assert.equal(node('crawl-activity-progress').value,2);
+ assert.equal(node('crawl-queue-next').disabled,true);
+ assert.deepEqual(lists.download.map(job=>job.id),[1]);
+ assert.deepEqual(lists.crawl.map(job=>job.id),[5]);
+ node('download-queue-next').onclick();
+ await flush();
+ assert.match(requests.at(-1),/download_page=2&crawl_page=1$/);
+ assert.deepEqual(lists.download.map(job=>job.id),[2]);
+ assert.equal(node('download-queue-previous').disabled,false);
+}
 const image=()=>({isConnected:true,src:'',addEventListener(){}});
 const busy=()=>({ok:false,status:503,headers:{get:name=>name==='X-Preview-Busy'?'1':'60'},body:{cancel:async()=>{}}});
 const success=()=>({ok:true,status:200,blob:async()=>({})});
@@ -324,6 +356,7 @@ async function testLibraryRefreshPreservesSearchAndCount(){
 }
 (async()=>{
  testScriptsInitializeInPageOrder();
+ await testActivityUsesFullCountsAndSeparatePages();
  await testCooldown();await testDetachedImage();await testRequestBodyTimeout();await testStalePageCancellation();await testSectionsLoadIndependently();
  await testLongSearchResponseHasNoBrowserDeadline();
  await testTagCountAfterRender();
@@ -333,5 +366,5 @@ async function testLibraryRefreshPreservesSearchAndCount(){
  await testDownloadFilterUpdatesResultsAndCounts();
  await testPendingDownloadCountDoesNotBlockRefreshOrNavigation();
  await testStoredDownloadTotalsRefreshWithoutCountingOrReloadingThePage();
- console.log('PASS: preview handling, independent page/count loading, collection download status, library refresh isolation, cancellation, and manual retry after failure');
+ console.log('PASS: activity paging and totals, preview handling, independent page/count loading, collection download status, library refresh isolation, cancellation, and manual retry after failure');
 })().catch(error=>{console.error(error);process.exitCode=1});
