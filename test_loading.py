@@ -173,7 +173,10 @@ class BrowseTests(unittest.TestCase):
           CREATE TABLE file_locations(file_id,status);
           CREATE TABLE jobs(kind,status,download_post_id);
           CREATE TABLE search_counts(search_id,total,downloaded);
+          CREATE TABLE collection_posts(search_id,post_id,downloaded,PRIMARY KEY(search_id,post_id));
+          CREATE TABLE download_count_pending(post_id PRIMARY KEY);
           INSERT INTO result_order VALUES(1,7,1,10,1,20),(2,7,2,20,2,30),(3,8,3,30,3,40),(4,99,4,40,4,50);
+          INSERT INTO collection_posts VALUES(7,1,0),(7,2,1),(8,3,0),(99,4,1);
           INSERT INTO post_records VALUES(1,1,'100','one',10),(2,1,'200','two',20),(3,1,'300','three',30),(4,1,'400','outside',40);
           INSERT INTO post_media VALUES(12,2); INSERT INTO media_files VALUES(12,22);
           INSERT INTO file_locations VALUES(22,'present');
@@ -330,6 +333,25 @@ class BrowseFilterTests(BrowseTests):
         for suffix in ('', '/page', '/count'):
             with self.assertRaisesRegex(ValueError, 'supported download state'):
                 self.endpoint(suffix, download_state='invalid')
+
+    def test_downloaded_page_reconciles_pending_additions_and_removals(self):
+        self.db.executescript("""
+          INSERT INTO post_media VALUES (11,1),(13,3),(14,4);
+          INSERT INTO media_files VALUES (11,21),(13,23),(14,24);
+          UPDATE file_locations SET status='missing' WHERE file_id=22;
+          INSERT INTO file_locations VALUES (21,'present'),(23,'present'),(23,'present'),(24,'present');
+          INSERT INTO download_count_pending VALUES (1),(2),(3),(4);
+        """)
+        for sort in self.module.SORT_FIELDS:
+            with self.subTest(sort=sort):
+                args = dict(sort=sort, per_page=1, download_state='downloaded')
+                first = self.endpoint('/page', **args)
+                second = self.endpoint('/page', page=2, **args)
+                expected = [1, 3] if sort in ('post_oldest', 'added_oldest') else [3, 1]
+                self.assertEqual([p['record_id'] for p in first['posts'] + second['posts']], expected)
+                self.assertTrue(first['has_next'])
+                self.assertFalse(second['has_next'])
+                self.assertEqual([p['record_id'] for p in self.browse(**args)['posts']], expected[:1])
 
     def test_download_count_admission_leaves_page_and_normal_counts_available(self):
         build_filter = self.module.build_filter

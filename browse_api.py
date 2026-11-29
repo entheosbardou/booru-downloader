@@ -64,6 +64,27 @@ def download_filter(state):
     raise ValueError('Choose a supported download state.')
 
 
+def downloaded_results(db, ids):
+    """Use saved membership flags and reconcile posts still in the update queue."""
+    slots = ','.join('?' for _ in ids)
+    mysql = getattr(db, 'is_mysql', False)
+    membership_index = ' FORCE INDEX (PRIMARY)' if mysql else ''
+    ordered_join = 'STRAIGHT_JOIN' if mysql else 'JOIN'
+    # DISTINCT materializes the small set of flagged memberships before checking
+    # the queue or joining result_order. The primary-key range covers only this scope.
+    return f"""SELECT ro.* FROM (
+        SELECT flags.search_id,flags.post_id FROM (
+            SELECT DISTINCT cp.search_id,cp.post_id FROM collection_posts cp{membership_index}
+            WHERE cp.search_id IN ({slots}) AND cp.downloaded=1
+        ) AS flags LEFT JOIN download_count_pending pending ON pending.post_id=flags.post_id
+        WHERE pending.post_id IS NULL
+        UNION ALL
+        SELECT cp.search_id,cp.post_id FROM download_count_pending pending
+        {ordered_join} collection_posts cp ON cp.post_id=pending.post_id
+        WHERE cp.search_id IN ({slots}) AND {downloaded_post('pending.post_id')}
+    ) AS saved {ordered_join} result_order ro ON ro.search_id=saved.search_id AND ro.post_id=saved.post_id""", [*ids,*ids]
+
+
 def browse_args(positive):
     """Request arguments shared by the page, count and combined endpoints."""
     per_page = positive(request.args.get('per_page', 48), 500)
@@ -75,8 +96,9 @@ def browse_args(positive):
     if sort not in SORT_FIELDS:
         raise ValueError('Choose a supported result sort order.')
     download_state = request.args.get('download_state', 'all')
+    download_filter(download_state)
     return dict(page=positive(request.args.get('page', 1), 1000000), per_page=per_page, chunk_size=chunk_size,
-                chunk_offset=chunk_offset, term=request.args.get('filter', '').strip(), sort=sort, download_state=download_state, download_filter=download_filter(download_state),
+                chunk_offset=chunk_offset, term=request.args.get('filter', '').strip(), sort=sort, download_state=download_state,
                 direction='ASC' if sort in ('post_oldest','added_oldest') else 'DESC')
 
 
@@ -111,18 +133,21 @@ def search_response(app, operation, keepalive):
                     headers={'Cache-Control':'no-store, no-transform', 'X-Saved-Tag-Stream':'1'})
 
 
-def build_filter(db, ids, term, *, download_filter='', scoped_page=None, wait_for_result=False):
+def build_filter(db, ids, term, *, download_state='all', scoped_page=None, wait_for_result=False):
     """SQL for the result_order rows a saved-result filter keeps; (None, None, None) when unfiltered."""
     slots = ','.join('?' for _ in ids)
+    post_predicate = download_filter(download_state)
     if not term:
-        if not download_filter:
+        if not post_predicate:
             return None, None, None
-        page = scoped_page('', download_filter, []) if scoped_page else None
+        if download_state == 'downloaded':
+            return (*downloaded_results(db, ids), None)
+        page = scoped_page('', post_predicate, []) if scoped_page else None
         if page is not None:
             return (*page, None)
-        return f'SELECT ro.* FROM result_order ro WHERE ro.search_id IN ({slots}){download_filter}', ids, None
+        return f'SELECT ro.* FROM result_order ro WHERE ro.search_id IN ({slots}){post_predicate}', ids, None
     if term[:3].casefold() == 'id:':
-        return ('SELECT ro.* FROM result_order ro JOIN posts p ON p.id=ro.post_id WHERE ro.search_id IN ('+slots+') AND p.remote_id=?'+download_filter,
+        return ('SELECT ro.* FROM result_order ro JOIN posts p ON p.id=ro.post_id WHERE ro.search_id IN ('+slots+') AND p.remote_id=?'+post_predicate,
                 [*ids,term[3:].strip()], None)
     if term[:4].casefold() == 'job:':
         number = term[4:].strip()
@@ -134,10 +159,10 @@ def build_filter(db, ids, term, *, download_filter='', scoped_page=None, wait_fo
             LEFT JOIN posts p ON p.id=j.download_post_id
             WHERE j.id=? AND j.kind='download' AND j.search_id IN ("""+slots+")",(int(number),*ids)).fetchone()
         if job and job['download_post_id']:
-            return 'SELECT ro.* FROM result_order ro WHERE ro.search_id=? AND ro.post_id=?'+download_filter, [job['search_id'],job['download_post_id']], job
+            return 'SELECT ro.* FROM result_order ro WHERE ro.search_id=? AND ro.post_id=?'+post_predicate, [job['search_id'],job['download_post_id']], job
         return 'SELECT * FROM result_order WHERE 1=0', [], job
     sql, params = tag_index.filter_query(db,ids,term,scoped_page=scoped_page,wait_for_result=wait_for_result,
-                                        post_predicate=download_filter)
+                                        post_predicate=post_predicate)
     return sql, params, None
 
 
@@ -183,7 +208,7 @@ def fetch_results_page(db, ids, args, limit, offset, *, wait_for_result=False):
         return None
 
     filtered_sql, filtered_params, job = build_filter(
-        db, ids, args['term'], download_filter=args['download_filter'], scoped_page=scoped_page if window <= MAX_SCOPED_WINDOW else None,
+        db, ids, args['term'], download_state=args['download_state'], scoped_page=scoped_page if window <= MAX_SCOPED_WINDOW else None,
         wait_for_result=wait_for_result)
     read_args = dict(ids=ids,args=args,limit=limit,offset=offset,with_status=False)
     remaining_ms = None if wait_for_result else PAGE_LIMIT_MS
@@ -297,7 +322,7 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
                 if not term:
                     total = stored_result_total(db, ids, download_state)
                 else:
-                    filtered_sql, filtered_params, _ = build_filter(db,ids,term,download_filter=download_predicate,wait_for_result=wait_for_result)
+                    filtered_sql, filtered_params, _ = build_filter(db,ids,term,download_state=download_state,wait_for_result=wait_for_result)
                     limit = DOWNLOAD_COUNT_LIMIT_MS if download_predicate else COUNT_LIMIT_MS
                     hint = '' if wait_for_result else f'/*+ MAX_EXECUTION_TIME({limit}) */ '
                     total = db.execute('SELECT '+hint+'count(*) FROM ('+filtered_sql+') AS filtered',filtered_params).fetchone()[0]
@@ -317,7 +342,7 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
         page_limit = min(args['chunk_size'],per_page-args['chunk_offset'])
         with database() as db:
             ids = [row['id'] for row in scoped_searches(db,sid,gid)]
-            filtered_sql, filtered_params, lookup_job = build_filter(db,ids,args['term'],download_filter=args['download_filter'])
+            filtered_sql, filtered_params, lookup_job = build_filter(db,ids,args['term'],download_state=args['download_state'])
             if not args['term']:
                 total = stored_result_total(db, ids, args['download_state'])
             elif args['term'][:3].casefold() in ('id:',) or args['term'][:4].casefold() == 'job:':

@@ -1,5 +1,12 @@
 # Project status
 
+## Downloaded cards in large collections (November 28, 2026)
+
+- Collection 88 held 1,100,576 saved posts. Its unfiltered first page returned 48 cards, while **Downloaded** failed with HTTP 500 after 17.7 seconds when MySQL interrupted the page query.
+- Pages filtered only to **Downloaded** now scan stored membership flags and check file locations only for posts with a pending tally update. The page still uses the selected sort and applies pagination after filtering. The query uses the existing tables and indexes.
+- A read-only check against the same production data returned the first 48 cards in 0.85 seconds with the updated handler. The post status endpoint confirmed all 48 had a present file. Python compilation, 39 unit tests, JavaScript syntax and behavior checks, Compose validation, and a clean Docker build passed.
+- The candidate image on `linux-docker` is `booru-downloader:large-downloaded-collections` (`sha256:34ab4baa1fe472712062c4beff1a436471a6c00d1239dac78f04c57dd8366938`). Production remains on revision `8172508`. Deployment is pending.
+
 ## Collection browser startup and visible tallies (November 28, 2026)
 
 - The deployed browser loaded the download-count script before the app defined its DOM helper. The script failed before initializing its count state, which stopped collection selection and card loading. Button binding now runs during app startup, after the helper is available.
