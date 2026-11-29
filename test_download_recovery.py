@@ -1,0 +1,91 @@
+"""Download regressions with synthetic media and no production database."""
+import hashlib
+import io
+import json
+import os
+from contextlib import nullcontext
+from email.message import Message
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+from adapters import BooruSource
+
+
+class DownloadRecoveryTests(TestCase):
+    def setUp(self):
+        work = self.enterContext(TemporaryDirectory())
+        with patch.dict(os.environ, {'DISABLE_WORKER': '1', 'DATA_DIR': work, 'DOWNLOAD_ROOT': work}), \
+                patch('mysql_store.startup'):
+            import app
+        self.worker = app
+        self.root = Path(work)
+        self.enterContext(patch.object(app, 'ROOT', self.root))
+        image = io.BytesIO()
+        Image.new('RGB', (2, 2), 'blue').save(image, format='PNG')
+        self.image = image.getvalue()
+        self.md5 = hashlib.md5(self.image).hexdigest()
+
+    def download(self, client, url, *, size_site=False, lookup=None):
+        app = self.worker
+        db = Mock()
+        record = dict(remote_id='42', source_id=1, file_url=url, file_ext='png' if url else '',
+                      md5=self.md5 if url else '')
+        db.execute.return_value.fetchone.side_effect = [record, {'source_id': 1, 'tags': 'fixture'}, None]
+        opener = Mock()
+
+        def open_file(request, timeout):
+            response = io.BytesIO(self.image)
+            response.headers = Message()
+            response.headers['Content-Type'] = 'application/octet-stream' if size_site else 'image/png'
+            response.headers['Content-Length'] = str(len(self.image))
+            if size_site:
+                response.headers['Content-Disposition'] = 'attachment; filename="original.png"'
+            return response
+
+        opener.open.side_effect = open_file
+        with patch.multiple(app, database=lambda: nullcontext(db), get_source=Mock(return_value=client),
+                            check_stop=Mock(), pace_search=Mock(), respect_download_backoff=Mock(),
+                            read_setting=Mock(return_value='0'), governor=Mock(),
+                            build_opener=Mock(return_value=opener), generate_thumbnail=Mock(),
+                            report_transfer_progress=Mock()):
+            app.download_new_file({'id': 3, 'search_id': 2, 'max_attempts': 1},
+                                  {'id': 5, 'folder': str(self.root), 'collection_name': 'fixture'})
+        path = Path(db.record_download.call_args.args[1])
+        self.assertEqual(path.read_bytes(), self.image)
+        self.assertEqual(path.suffix, '.png')
+        if lookup:
+            lookup.assert_called_once()
+        return [(call.args[0].get_method(), call.args[0].full_url) for call in opener.open.call_args_list]
+
+    def test_e621_legacy_and_current_originals(self):
+        client = BooruSource({'api': 'e621', 'url': 'https://e621.net'})
+        url = 'https://static1.e621.net/data/original.png'
+        metadata = dict(ext='png', size=len(self.image), md5=self.md5)
+        legacy = dict(file=dict(metadata, url=url, width=2, height=2))
+        current = dict(files=dict(meta=metadata, original=dict(url=url, width=2, height=2)))
+        for fields in (legacy, current):
+            with self.subTest(fields=list(fields)):
+                post, = client.parse(json.dumps({'posts': [dict(id=42, **fields)]}).encode())
+                self.assertEqual((post['file_url'], post['file_ext'], post['checksum'], post['file_size']),
+                                 (url, 'png', self.md5, len(self.image)))
+        fresh = client.normalize(dict(id=42, **current))
+        self.assertEqual(client.normalize({'id': 42, 'files': {'original': {'url': None}}})['file_url'], '')
+        with patch.object(client, 'fetch', return_value=[dict(fresh, id=41), fresh]) as fetch:
+            self.assertEqual(self.download(client, '', lookup=fetch), [('GET', url)])
+            self.assertEqual(fetch.call_args.args, ('id:42',))
+
+    def test_xbooru_uses_original_url_unchanged(self):
+        client = BooruSource({'api': 'gelbooru', 'url': 'https://xbooru.com'})
+        url = 'https://img.xbooru.com/images/original.png'
+        self.assertEqual(self.download(client, url), [('GET', url)])
+
+    def test_sizebooru_uses_attachment_filename_when_html_has_no_filename(self):
+        client = BooruSource({'api': 'shimmie', 'url': 'https://sizebooru.com'})
+        url = 'https://sizebooru.com/Picture/42'
+        page = b'<img src="/Picture/42" alt="A title. Not a filename">'
+        with patch.object(client, '_read', side_effect=lambda *args: args[-1](page)):
+            self.assertEqual(self.download(client, '', size_site=True), [('HEAD', url), ('GET', url)])

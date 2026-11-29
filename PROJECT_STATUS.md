@@ -1,5 +1,12 @@
 # Project status
 
+## Original download recovery (November 29, 2026)
+
+- e621 now reads the current nested media fields and still accepts legacy responses. An existing download job with no saved e621 original requests the exact post again using the configured profile and uses the returned size and checksum. Xbooru uses the original URL from the API without adding a post ID query. SizeChangeBooru reads the original filename from its attachment headers when the post page links to `/Picture/<id>`.
+- A read-only check of the 343 exported failures found original URLs and verification metadata for 83 of 84 e621 posts. An exact post lookup and subsequent request returned image headers for one of them. The remaining e621 post was marked deleted and its saved file URL returned HTTP 404. Live checks returned image headers for nine of ten Xbooru originals and attachment filenames for all five SizeChangeBooru originals. One Xbooru URL redirected to HTTP.
+- ATF recorded 188 media response failures and four missing original URLs. Two of the 188 then returned image headers during a live check. A targeted retry for ATF jobs #161522 and #161523 completed in production and both files were present on disk. The cause of the earlier responses remains unverified. All 52 Danbooru records lacked an original URL, and two live details still omitted it with the configured account.
+- Python compilation, 42 isolated unit tests, JavaScript syntax and behavior checks, Compose validation, and a clean build passed. The candidate image on `linux-docker` is `booru-downloader:original-download-recovery` (`sha256:74d698d6a99bcc95c68a178860909130e59052419d115491f9633ba0b09f6c9f`). Production was verified on revision `7120026`. Deployment and production job retries are pending.
+
 ## Activity counts for large queues (November 29, 2026)
 
 - Activity shows separate download and crawl counters, progress bars, queues, and recent history. The server counts all jobs for active searches by type and status. The browser loads up to 40 queue entries and 20 recent entries per type. Failures and their JSON export can be filtered by type.

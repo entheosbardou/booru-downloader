@@ -193,7 +193,7 @@ class WebPostParser(HTMLParser):
                                        preview_url=path))
                 self.anchor = None
         if tag in ('img', 'video', 'source', 'a') and re.fullmatch(r'/Picture/\d+', path):
-            self.originals.append((path, attrs.get('alt') or attrs.get('download') or ''))
+            self.originals.append((path, ''))
 
     def handle_endtag(self, tag):
         if tag == 'a':
@@ -628,13 +628,29 @@ class BooruSource:
                 post[key] = field(raw, path)
             raw = post
         if self.api == 'e621':
-            file = raw.get('file') or {}
-            preview = raw.get('preview') or {}
+            files = raw.get('files')
+            if isinstance(files, dict):
+                metadata = files.get('meta') or {}
+                original = files.get('original') or {}
+                preview = files.get('preview') or {}
+                sample = files.get('sample') or {}
+                preview_url = preview.get('webp') or preview.get('jpg')
+                sample_url = (sample.get('webp') or sample.get('jpg')) if metadata.get('has_sample') else ''
+            else:
+                original = metadata = raw.get('file') or {}
+                preview = raw.get('preview') or {}
+                sample = raw.get('sample') or {}
+                preview_url = preview.get('url')
+                sample_url = sample.get('url')
             tag_groups = raw.get('tags') or {}
             tags = [tag for group in tag_groups.values() for tag in group] if isinstance(tag_groups, dict) else []
-            post.update(tags=' '.join(tags), file_url=file.get('url'), preview_url=preview.get('url'),
-                        width=file.get('width'), height=file.get('height'), md5=file.get('md5'),
-                        file_ext=file.get('ext'), file_size=file.get('size'),
+            post.update(tags=' '.join(tags), file_url=original.get('url'), preview_url=preview_url,
+                        sample_url=self.absolute(sample_url), width=original.get('width'), height=original.get('height'),
+                        preview_width=preview.get('width'), preview_height=preview.get('height'),
+                        sample_width=sample.get('width'), sample_height=sample.get('height'),
+                        md5=metadata.get('md5'), file_ext=metadata.get('ext'), file_size=metadata.get('size'),
+                        duration=metadata.get('duration'),
+                        is_deleted=(raw.get('flags') or {}).get('deleted', False),
                         score=(raw.get('score') or {}).get('total', 0), source='\n'.join(raw.get('sources') or []))
         elif self.api == 'danbooru':
             post.update(tags=raw.get('tag_string', ''), width=raw.get('image_width'), height=raw.get('image_height'),
@@ -842,6 +858,8 @@ class BooruSource:
                 if self.web_post_site == 'sizebooru.com':
                     if parsed.path != '/Picture/' + pid:
                         continue
+                    # The download endpoint names the file in Content-Disposition.
+                    return dict(post, file_url=self.api_url + parsed.path, file_ext='')
                 else:
                     match = re.fullmatch(r'/_images/([a-f0-9]{32})/' + pid + r'(?:%20[^/]*)?\.[a-zA-Z0-9]+', parsed.path)
                     if not match:

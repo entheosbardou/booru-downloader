@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from contextlib import contextmanager
 from pathlib import Path
 from itertools import batched
-from urllib.parse import urlparse, urlunparse, parse_qs
+from urllib.parse import urlparse, parse_qs
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from flask import Flask, Response, abort, jsonify, request, send_from_directory, send_file
@@ -48,6 +48,7 @@ DOWNLOAD_EXTENSIONS = frozenset({
     'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'tif', 'tiff', 'svg',
     'jxl', 'zip', 'mp4', 'webm', 'swf',
 })
+MISSING_ORIGINAL = 'The site provided no original file URL. Check access to the original with the configured site account.'
 PACING_GUARD = threading.Lock()
 PACING = {}
 FILE_GUARD = threading.Lock()
@@ -1204,7 +1205,7 @@ def download(job, payload):
         return download_new_file(job,payload)
 
 
-def paheal_original_extension(job, client, url, delay):
+def original_extension_from_headers(job, client, url, delay):
     url = client.valid_file_url(url)
     respect_download_backoff(job, client)
     pace_search(delay, ('download', client.id))
@@ -1234,7 +1235,7 @@ def download_new_file(job, payload):
         post = post_value(record)
         client = get_source(db, search['source_id'], require_enabled=True)
         delay = client.download_interval or float(read_setting(db, 'delay', '2'))
-    if client.web_post_site and not post.get('file_url'):
+    if not post.get('file_url') and (client.web_post_site or client.api == 'e621'):
         respect_download_backoff(job, client)
 
         def pace_post_lookup():
@@ -1242,7 +1243,14 @@ def download_new_file(job, payload):
             pace_search(client.min_delay, client.id)
             check_stop(job['id'])
 
-        post = client.web_original(post, pace_post_lookup)
+        if client.web_post_site:
+            post = client.web_original(post, pace_post_lookup)
+        else:
+            # Older saved e621 records can be missing all media fields.
+            matches = client.fetch(f"id:{post['id']}", limit=1, before_request=pace_post_lookup, retries=1, timeout=20)
+            fresh = next((item for item in matches if item['id'] == post['id']), None)
+            if fresh:
+                post = fresh
     rating_folder = client.rating_directory(post.get('rating'))
     subdir = safe_subdir(payload.get('source_subdir', client.subdir))
     grouped = payload.get('collection_name')
@@ -1260,10 +1268,13 @@ def download_new_file(job, payload):
     if algorithm not in lengths or (expected and (len(expected) != lengths[algorithm] or any(c not in '0123456789abcdef' for c in expected))):
         raise ValueError('The site provided an invalid file checksum.')
     ext = media_extension(post.get('file_ext'))
-    if ext not in DOWNLOAD_EXTENSIONS and post.get('file_url') and urlparse(client.url).hostname == 'rule34.paheal.net':
-        ext = paheal_original_extension(job, client, post['file_url'], delay)
+    if ext not in DOWNLOAD_EXTENSIONS and post.get('file_url') and (
+            client.web_post_site == 'sizebooru.com' or urlparse(client.url).hostname == 'rule34.paheal.net'):
+        ext = original_extension_from_headers(job, client, post['file_url'], delay)
     if ext not in DOWNLOAD_EXTENSIONS:
-        raise ValueError('The original is unavailable or its file type is unsupported. Check the source post/account access.')
+        if not post.get('file_url'):
+            raise ValueError(MISSING_ORIGINAL)
+        raise ValueError('The original file type is unsupported.')
     remote = str(post['id'])
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', remote):
         raise ValueError('The post has an invalid file identifier.')
@@ -1291,14 +1302,9 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
     reusable = target.is_file() and ((expected and digest(target, algorithm) == expected) or (not expected and previous and digest(target) == previous[0]))
     if not reusable:
         if not post.get('file_url'):
-            raise ValueError('The site API did not provide an original file for this post. Open the source post to check account access; refreshing cannot restore a file the site withholds.')
+            raise ValueError(MISSING_ORIGINAL)
         post = refresh_expiring_media(payload['id'], client, post, 'file_url')
-        url = post.get('file_url') or ''
-        parsed = urlparse(url)
-        if (urlparse(client.url).hostname == 'xbooru.com'
-                and parsed.hostname == 'img.xbooru.com' and not parsed.query):
-            url = urlunparse(parsed._replace(query=str(post['id'])))
-        url = client.valid_file_url(url)
+        url = client.valid_file_url(post.get('file_url') or '')
         partial = target.with_suffix(target.suffix + '.part-' + str(job['id']))
         for attempt in range(int(job['max_attempts'])):
             check_stop(job['id'])
@@ -1321,6 +1327,8 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
                     verified_untyped = (not kind and verify and expected and client.web_post_site == 'rule34hentai.net'
                                         and urlparse(response.geturl()).hostname == client.web_post_site)
                     if not verified_untyped and not kind.startswith(('image/', 'video/', 'application/zip', 'application/octet-stream', 'application/x-shockwave-flash')):
+                        if kind.startswith('text/html'):
+                            raise ValueError('The original file URL returned a web page instead of media. Retry the download or check site access.')
                         raise ValueError('The site did not return an original image or supported media file.')
                     length = int(response.headers.get('Content-Length') or 0)
                     while True:
