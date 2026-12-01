@@ -157,6 +157,27 @@ class Redirects(HTTPRedirectHandler):
         return redirected
 
 
+class XbooruHotlinkRedirect(ValueError):
+    pass
+
+
+class XbooruOriginalRedirects(Redirects):
+    def __init__(self, validator, original_url):
+        super().__init__(validator)
+        self.original_url = original_url
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        source = urlparse(req.full_url)
+        target = urlparse(newurl)
+        if (req.full_url == self.original_url and source.netloc == 'img.xbooru.com'
+                and source.path.startswith('/images/') and not source.query
+                and target.scheme == 'http' and target.netloc == 'xbooru.com'
+                and target.path == '/public/hotlink.php'):
+            fp.close()
+            raise XbooruHotlinkRedirect('Xbooru redirected the original to its HTTP hotlink page.')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None

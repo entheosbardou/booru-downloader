@@ -1,5 +1,11 @@
 # Project status
 
+## Xbooru HTTPS originals (December 1, 2026)
+
+- The production HTTPS error came from Xbooru redirecting the original URL to an HTTP help page. Thirteen failed jobs covered seven distinct posts. All seven returned image headers using the original URL format published on Xbooru's post pages.
+- Downloads try the stored URL first. When the original image host redirects that request to Xbooru's HTTP help page, the worker retries over HTTPS with the doubled slash and post ID query used by Xbooru's post pages. Existing HTTPS validation and checksum verification still apply.
+- Python compilation, JavaScript syntax, Compose validation, 44 isolated unit tests, and a clean Docker build passed. The candidate image on `linux-docker` is `booru-downloader:xbooru-post-page-original` (`sha256:e8abacc70b49f9a99b0c8c88307859d493c9cb015f9712b4133c86916ef1d9c8`). Production was verified on revision `a8e96bc`. Deployment and production job retries are pending.
+
 ## Original download recovery (November 29, 2026)
 
 - e621 now reads the current nested media fields and still accepts legacy responses. An existing download job with no saved e621 original requests the exact post again using the configured profile and uses the returned size and checksum. Xbooru uses the original URL from the API without adding a post ID query. SizeChangeBooru reads the original filename from its attachment headers when the post page links to `/Picture/<id>`.

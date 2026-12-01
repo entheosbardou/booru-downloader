@@ -9,10 +9,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from urllib.request import Request
 
 from PIL import Image
 
-from adapters import BooruSource
+from adapters import BooruSource, XbooruOriginalRedirects
 
 
 class DownloadRecoveryTests(TestCase):
@@ -29,15 +30,19 @@ class DownloadRecoveryTests(TestCase):
         self.image = image.getvalue()
         self.md5 = hashlib.md5(self.image).hexdigest()
 
-    def download(self, client, url, *, size_site=False, lookup=None):
+    def download(self, client, url, *, size_site=False, lookup=None, redirect=None):
         app = self.worker
         db = Mock()
         record = dict(remote_id='42', source_id=1, file_url=url, file_ext='png' if url else '',
                       md5=self.md5 if url else '')
         db.execute.return_value.fetchone.side_effect = [record, {'source_id': 1, 'tags': 'fixture'}, None]
         opener = Mock()
+        build_opener = Mock(return_value=opener)
 
         def open_file(request, timeout):
+            if redirect and request.full_url == url:
+                handler = build_opener.call_args.args[0]
+                handler.redirect_request(request, io.BytesIO(), 302, 'Found', Message(), redirect)
             response = io.BytesIO(self.image)
             response.headers = Message()
             response.headers['Content-Type'] = 'application/octet-stream' if size_site else 'image/png'
@@ -50,9 +55,9 @@ class DownloadRecoveryTests(TestCase):
         with patch.multiple(app, database=lambda: nullcontext(db), get_source=Mock(return_value=client),
                             check_stop=Mock(), pace_search=Mock(), respect_download_backoff=Mock(),
                             read_setting=Mock(return_value='0'), governor=Mock(),
-                            build_opener=Mock(return_value=opener), generate_thumbnail=Mock(),
-                            report_transfer_progress=Mock()):
-            app.download_new_file({'id': 3, 'search_id': 2, 'max_attempts': 1},
+                            build_opener=build_opener, generate_thumbnail=Mock(),
+                            report_transfer_progress=Mock()), patch.object(app.time, 'sleep'):
+            app.download_new_file({'id': 3, 'search_id': 2, 'max_attempts': 3 if redirect else 1},
                                   {'id': 5, 'folder': str(self.root), 'collection_name': 'fixture'})
         path = Path(db.record_download.call_args.args[1])
         self.assertEqual(path.read_bytes(), self.image)
@@ -82,6 +87,21 @@ class DownloadRecoveryTests(TestCase):
         client = BooruSource({'api': 'gelbooru', 'url': 'https://xbooru.com'})
         url = 'https://img.xbooru.com/images/original.png'
         self.assertEqual(self.download(client, url), [('GET', url)])
+
+    def test_xbooru_retries_known_hotlink_redirect_over_https(self):
+        client = BooruSource({'api': 'gelbooru', 'url': 'https://xbooru.com'})
+        url = 'https://img.xbooru.com/images/original.png'
+        redirect = 'http://xbooru.com/public/hotlink.php?id=42'
+        page_url = 'https://img.xbooru.com//images/original.png?42'
+        self.assertEqual(self.download(client, url, redirect=redirect), [('GET', url), ('GET', page_url)])
+
+    def test_xbooru_rejects_other_http_redirects(self):
+        client = BooruSource({'api': 'gelbooru', 'url': 'https://xbooru.com'})
+        url = 'https://img.xbooru.com/images/original.png'
+        handler = XbooruOriginalRedirects(client.valid_file_url, url)
+        for redirect in ('http://xbooru.com/images/original.png', 'http://other.test/public/hotlink.php'):
+            with self.subTest(redirect=redirect), self.assertRaisesRegex(ValueError, 'Image URLs must use HTTPS'):
+                handler.redirect_request(Request(url), io.BytesIO(), 302, 'Found', Message(), redirect)
 
     def test_sizebooru_uses_attachment_filename_when_html_has_no_filename(self):
         client = BooruSource({'api': 'shimmie', 'url': 'https://sizebooru.com'})

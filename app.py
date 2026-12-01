@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from contextlib import contextmanager
 from pathlib import Path
 from itertools import batched
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, urlunparse, parse_qs
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from flask import Flask, Response, abort, jsonify, request, send_from_directory, send_file
@@ -23,7 +23,8 @@ from pymysql.err import OperationalError
 from crawler import FIELDS
 from source import (DEFAULT_SOURCE_URL, SOURCE_URL, SOURCE_NAME, SOURCE_API, FILE_HOSTS, valid_file_url,
                     POST_PATH, RATING_LABELS, SAFE_RATING, USER_AGENT, post_url, rating_directory)
-from adapters import BooruSource, PRESETS, ADAPTERS, safe_subdir, media_extension, site_post_rating, Redirects
+from adapters import (BooruSource, PRESETS, ADAPTERS, safe_subdir, media_extension, site_post_rating,
+                      Redirects, XbooruOriginalRedirects, XbooruHotlinkRedirect)
 from rate_limits import governor, Deferred
 from rate_groups import group_sources, group
 import tag_index
@@ -1305,6 +1306,7 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
             raise ValueError(MISSING_ORIGINAL)
         post = refresh_expiring_media(payload['id'], client, post, 'file_url')
         url = client.valid_file_url(post.get('file_url') or '')
+        xbooru = urlparse(client.url).hostname == 'xbooru.com' and re.fullmatch(r'[0-9]+', str(post['id']))
         partial = target.with_suffix(target.suffix + '.part-' + str(job['id']))
         for attempt in range(int(job['max_attempts'])):
             check_stop(job['id'])
@@ -1321,7 +1323,9 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
                 req = Request(url, headers=client.download_headers(url))
                 partial.unlink(missing_ok=True)
                 governor.before(client.url,url,api=False,interval=delay)
-                with build_opener(Redirects(client.valid_file_url)).open(req, timeout=45) as response, partial.open('xb') as out:
+                redirects = (XbooruOriginalRedirects(client.valid_file_url, url) if xbooru
+                             else Redirects(client.valid_file_url))
+                with build_opener(redirects).open(req, timeout=45) as response, partial.open('xb') as out:
                     governor.observe(client.url,url,response.headers,api=False)
                     kind = response.headers.get('Content-Type', '').lower()
                     verified_untyped = (not kind and verify and expected and client.web_post_site == 'rule34hentai.net'
@@ -1352,6 +1356,13 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
                 break
             except (Stopped,RateLimited,Deferred):
                 raise
+            except XbooruHotlinkRedirect:
+                if attempt == int(job['max_attempts'])-1:
+                    raise
+                # Xbooru post pages use a doubled slash and the post ID for the original.
+                original = urlparse(url)
+                original_path = '/' + original.path
+                url = client.valid_file_url(urlunparse(original._replace(path=original_path, query=str(post['id']))))
             except HTTPError as exc:
                 governor.observe(client.url,url,exc.headers,exc.code,api=False)
                 if exc.code == 429 or (exc.code == 503 and exc.headers.get('Retry-After')):
