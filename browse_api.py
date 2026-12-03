@@ -5,6 +5,7 @@ from threading import Lock
 from flask import Response, jsonify, request
 from relational import post_value
 from download_counts import downloaded_post
+from download_verification import verify_collection_downloads
 import tag_index
 
 
@@ -112,7 +113,7 @@ def is_saved_tag_filter(term):
     return bool(term) and not term.casefold().startswith(('id:', 'job:'))
 
 
-def search_response(app, operation, keepalive):
+def search_response(app, operation, keepalive, *, label='Saved-tag search', stream_header='X-Saved-Tag-Stream'):
     if not keepalive:
         return jsonify(operation())
 
@@ -124,13 +125,13 @@ def search_response(app, operation, keepalive):
                 yield b' ' * 4096 + b'\n'
             yield app.json.dumps(future.result())
         except Exception:
-            app.logger.exception('Saved-tag search failed')
-            yield app.json.dumps({'error': 'The saved-tag search failed on the server.'})
+            app.logger.exception('%s failed', label)
+            yield app.json.dumps({'error': f'{label} failed on the server. Please retry.'})
         finally:
             future.cancel()
 
     return Response(generate(), mimetype='application/x-ndjson',
-                    headers={'Cache-Control':'no-store, no-transform', 'X-Saved-Tag-Stream':'1'})
+                    headers={'Cache-Control':'no-store, no-transform', stream_header:'1'})
 
 
 def build_filter(db, ids, term, *, download_state='all', scoped_page=None, wait_for_result=False):
@@ -251,7 +252,8 @@ def build_posts(db, rows, get_source, with_status):
     return result
 
 
-def register_browse_routes(app, *, database, scoped_searches, get_source, positive, tag_database=None):
+def register_browse_routes(app, *, database, scoped_searches, get_source, positive, tag_database=None, download_root=None):
+    verification_slot = Lock()
     tag_database = tag_database or database
 
     download_count_slot = Lock()
@@ -273,8 +275,7 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
         finally:
             download_count_slot.release()
 
-    @app.get('/api/collections/<int:gid>/download-status')
-    def collection_download_status(gid):
+    def collection_download_totals(gid):
         with database() as db:
             ids = [search['id'] for search in scoped_searches(db, gid=gid)]
             slots = ','.join('?' for _ in ids)
@@ -282,7 +283,32 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
                 COALESCE(SUM(c.downloaded),0) AS downloaded, MIN(s.complete) AS exhausted
                 FROM searches s LEFT JOIN search_counts c ON c.search_id=s.id
                 WHERE s.id IN ({slots}) AND s.deleted_at IS NULL""", ids).fetchone()
-        return jsonify(total=int(row['total']), downloaded=int(row['downloaded']), exhausted=bool(row['exhausted']))
+        return dict(total=int(row['total']), downloaded=int(row['downloaded']), exhausted=bool(row['exhausted']))
+
+    @app.get('/api/collections/<int:gid>/download-status')
+    def collection_download_status(gid):
+        return jsonify(collection_download_totals(gid))
+
+    @app.post('/api/collections/<int:gid>/download-status')
+    def check_collection_downloads(gid):
+        with database() as db:
+            ids = [search['id'] for search in scoped_searches(db, gid=gid)]
+
+        def check():
+            if not verification_slot.acquire(blocking=False):
+                return dict(error='A collection download check is already running.')
+            try:
+                checked = verify_collection_downloads(database, ids, download_root)
+                return dict(collection_download_totals(gid), checked_files=checked)
+            except ValueError as exc:
+                return dict(error=str(exc))
+            except OSError:
+                app.logger.exception('Could not read download storage during verification')
+                return dict(error='Could not read download storage. Check the storage connection and retry.')
+            finally:
+                verification_slot.release()
+
+        return search_response(app, check, True, label='Download verification', stream_header='X-Download-Check-Stream')
 
     @app.get('/api/collections/<int:gid>/posts/page')
     @app.get('/api/searches/<int:sid>/posts/page')

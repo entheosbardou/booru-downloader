@@ -17,8 +17,10 @@ async function checkCollectionDownloads(){
  button.disabled=true;
  status.textContent='Checking collection downloads…';
  try{
-  const {total,downloaded,exhausted}=await api(`${activePath()}/download-status`,undefined,{signal:controller.signal,timeout:40000});
+  const {total,downloaded,exhausted,checked_files}=await api(`${activePath()}/download-status`,{},{signal:controller.signal,timeout:null});
   if(collectionDownloadCheck!==controller)return;
+  Object.assign(activeSearch(),{count:total,downloaded});
+  renderSelectedResultTotals();
   const counts=`${downloaded.toLocaleString()} of ${total.toLocaleString()} downloaded`;
   const remaining=total-downloaded;
   let summary;
@@ -26,7 +28,12 @@ async function checkCollectionDownloads(){
   else if(remaining)summary=`${counts} · ${remaining.toLocaleString()} remaining`;
   else summary=exhausted?`Fully downloaded · ${counts}`:`All saved posts downloaded · ${counts}`;
   if(!exhausted)summary+=' · Site searches unfinished';
-  status.textContent=`${summary} · Checked at ${new Date().toLocaleTimeString()}`;
+  const files=`${checked_files.toLocaleString()} file ${checked_files===1?'location':'locations'} checked`;
+  status.textContent=`${summary} · ${files}`;
+  page=1;
+  selected.clear();
+  resetDownloadResultCount();
+  await loadPosts().catch(error=>toast(error.message,true));
  }catch(error){
   if(collectionDownloadCheck===controller)status.textContent=`Could not check downloads. ${error.message}`;
  }finally{

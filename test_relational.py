@@ -46,11 +46,21 @@ class Opener:
 with patch.object(app,'build_opener',return_value=Opener()),patch.object(app.governor,'before'),patch.object(app.governor,'observe'),patch.object(app.time,'sleep'):
  app.download(download_job,payload)
 with app.database() as db:
- assert db.execute('SELECT count(*) FROM downloads WHERE post_id=?',(rid,)).fetchone()[0]==1
+ saved_path=Path(db.execute('SELECT path FROM downloads WHERE post_id=?',(rid,)).fetchone()[0])
  assert db.raw_execute('SELECT sha256 FROM files WHERE sha256=%s',(hashlib.sha256(b'test').hexdigest(),)).fetchone()
  db.set_backoff(1,app.time.time()+60,2);db.set_dispatch(job['search_id'],app.time.time())
  runtime=db.raw_execute('SELECT consecutive_failures,last_download_started_at FROM source_runtime WHERE source_id=1').fetchone();assert runtime[0]==2 and runtime[1]
  db.raw_execute('UPDATE source_runtime SET backoff_until=NULL WHERE source_id=1')
+ db.raw_execute('DELETE FROM download_count_pending WHERE post_id=%s',(rid,))
+ db.raw_execute('UPDATE collection_posts SET downloaded=0 WHERE search_id=%s',(job['search_id'],))
+ db.raw_execute('UPDATE search_counts SET total=99,downloaded=0 WHERE search_id=%s',(job['search_id'],))
+status_url=f"/api/collections/{result['collection_id']}/download-status"
+assert call('get',status_url).get_json()['total']==99
+assert call('post',status_url,{}).get_json()==dict(total=1,downloaded=1,exhausted=True,checked_files=1)
+saved_path.unlink()
+assert call('post',status_url,{}).get_json()==dict(total=1,downloaded=0,exhausted=True,checked_files=1)
+saved_path.write_bytes(b'test')
+assert call('post',status_url,{}).get_json()==dict(total=1,downloaded=1,exhausted=True,checked_files=1)
 call('get','/api/state')
 # Soft deletion, restoration and retry paths exercise conditional unique values.
 call('post',f"/api/collections/{result['collection_id']}/delete",{})

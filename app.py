@@ -1514,7 +1514,7 @@ register_media_routes(app, database=database, get_source=get_source,
 from browse_api import register_browse_routes
 register_browse_routes(app, database=database, scoped_searches=scoped_searches,
                        get_source=display_source, positive=positive,
-                       tag_database=lambda:database(wait_for_reads=True))
+                       tag_database=lambda:database(wait_for_reads=True), download_root=ROOT)
 from state_api import register_state_routes
 register_state_routes(app, database=database, source_client=source_client,
                       search_display_name=search_display_name, read_setting=read_setting,

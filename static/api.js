@@ -10,7 +10,8 @@ async function api(path,body,{signal,timeout=30000}={}){
     const response=await fetch('/api'+path,options);
     let data;
     try{data=await response.json()}catch(error){if(error.name==='AbortError')throw error;throw Error('The server returned an unexpected response.')}
-    if(!response.ok||(response.headers?.get('X-Saved-Tag-Stream')==='1'&&data?.error))
+    const streamed=response.headers?.get('X-Saved-Tag-Stream')==='1'||response.headers?.get('X-Download-Check-Stream')==='1';
+    if(!response.ok||(streamed&&data?.error))
       throw Error(data.error||`Request failed (${response.status})`);
     return data;
   }catch(error){

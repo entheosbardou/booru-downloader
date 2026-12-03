@@ -129,11 +129,14 @@ async function testStalePageCancellation(){
 }
 async function testCollectionDownloadStatus(){
  const pending=[];
- const rt=browseRuntime((url,body,{signal})=>new Promise((resolve,reject)=>{
-  pending.push({url,signal,resolve,reject});
+ const collection={children:[7,8]};
+ let reloads=0;
+ const rt=browseRuntime((url,body,{signal,timeout})=>new Promise((resolve,reject)=>{
+  pending.push({url,body,signal,timeout,resolve,reject});
  }));
- rt.context.activeSearch=()=>typeof rt.context.active==='string'?{children:[7,8]}:{};
+ rt.context.activeSearch=()=>typeof rt.context.active==='string'?collection:{};
  rt.context.activePath=()=>'/collections/'+rt.context.active.slice(2);
+ rt.context.loadPosts=async()=>{reloads++};
  rt.context.active='g-1';
  rt.run('resetCollectionDownloadStatus()');
  const button=rt.nodes.get('check-collection-downloads'),status=rt.nodes.get('collection-download-status');
@@ -141,15 +144,21 @@ async function testCollectionDownloadStatus(){
   const request=rt.run('checkCollectionDownloads()');
   assert.equal(button.disabled,true);
   assert.equal(pending.at(-1).url,'/collections/1/download-status');
-  pending.at(-1).resolve(data);
+  assert.equal(JSON.stringify(pending.at(-1).body),'{}');
+  assert.equal(pending.at(-1).timeout,null);
+  pending.at(-1).resolve({...data,checked_files:3});
   await request;
   assert.match(status.textContent,pattern);
+  assert.match(status.textContent,/3 file locations checked/);
+  assert.equal(collection.count,data.total);
+  assert.equal(collection.downloaded,data.downloaded);
   assert.equal(button.disabled,false);
  }
  await check({total:5,downloaded:3,exhausted:true},/^3 of 5 downloaded · 2 remaining/);
  await check({total:5,downloaded:5,exhausted:false},/^All saved posts downloaded.*Site searches unfinished/);
  await check({total:5,downloaded:5,exhausted:true},/^Fully downloaded/);
  await check({total:0,downloaded:0,exhausted:true},/^No saved posts/);
+ assert.equal(reloads,4);
  const failed=rt.run('checkCollectionDownloads()');
  pending.at(-1).reject(Error('Timed out'));
  await failed;

@@ -1,5 +1,11 @@
 # Project status
 
+## Collection download verification (December 2, 2026)
+
+- **Check downloads** verifies the collection's recorded file locations on disk, including locations marked missing. It checks for a nonempty regular file and compares its size when a recorded size is available. It repairs location status, post download flags, and both stored collection tallies, then reloads the results grid. Shared file changes also use the existing tally queue for other collections.
+- A production read-only check found that Rosalina's 4,144 apparent remaining posts pointed to 4,140 existing nonempty NAS files. The stored tally was stale and the page query correctly returned zero undownloaded posts.
+- Isolated MySQL 8.0.46 verified stale tally repair, missing tally creation, missing and restored files, size mismatches, shared files, repeated checks, and unavailable storage. Python compilation, 44 isolated unit tests, JavaScript syntax and behavior checks, Compose validation, and a clean build passed. The candidate is `booru-downloader:verify-collection-downloads` on `linux-docker` (`sha256:faaf01f3e4ed8e3df262c3f962d4067703a9666b53d4331e21fdbba1338b29d3`). Production remains on `40052cfc`; deployment is pending.
+
 ## Xbooru HTTPS originals (December 1, 2026)
 
 - The production HTTPS error came from Xbooru redirecting the original URL to an HTTP help page. Thirteen failed jobs covered seven distinct posts. All seven returned image headers using the original URL format published on Xbooru's post pages.
