@@ -1510,7 +1510,8 @@ def worker(kind):
 
 from media_api import register_media_routes
 register_media_routes(app, database=database, get_source=get_source,
-                      read_setting=read_setting, refresh_expiring_media=refresh_expiring_media)
+                      read_setting=read_setting, refresh_expiring_media=refresh_expiring_media,
+                      display_source=display_source)
 from browse_api import register_browse_routes
 register_browse_routes(app, database=database, scoped_searches=scoped_searches,
                        get_source=display_source, positive=positive,

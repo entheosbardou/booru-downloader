@@ -1,5 +1,11 @@
 # Project status
 
+## Booru Manager and original-post checks (December 3, 2026)
+
+- The existing private Booru Manager profile in Open WebUI can read failed jobs, clear or retry selected failures, skip a saved post, queue a crawl or downloads, and provide original-post links. Changes require confirmation in chat. Skip can permanently delete a post's unshared downloaded files. An Open WebUI cancellation, live failure reads, a failed download's source link, and an anonymous source-page HTTP 200 were verified. Successful mutations were tested against fixtures.
+- The source adds `GET /api/posts/<record_id>/original-status`. It checks the canonical page anonymously and can retry an authentication challenge with the saved cookie or compatible header credentials on the configured API host. It returns HTTP metadata, with redirects left for manual inspection. No credential values enter the response. Crawls and downloads continue using the normal configured source adapters.
+- Python compilation, JavaScript syntax, Compose validation, 46 isolated tests, and a clean image build passed. The candidate is `booru-downloader:original-post-status` on `linux-docker` (`sha256:ad26c3ae452aba88633d9d4bc5656759059af4131ea5c17e4651f764012f1444`). Production deployment and verification with a protected live source are pending. No database migration is required.
+
 ## Collection download verification (December 2, 2026)
 
 - **Check downloads** verifies the collection's recorded file locations on disk, including locations marked missing. It checks for a nonempty regular file and compares its size when a recorded size is available. It repairs location status, post download flags, and both stored collection tallies, then reloads the results grid. Shared file changes also use the existing tally queue for other collections.

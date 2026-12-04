@@ -503,4 +503,59 @@ class PreviewTests(unittest.TestCase):
         self.assertTrue(opener.open.call_args.args[0].full_url.endswith('/fresh.jpg'))
 
 
+class OriginalPostTests(unittest.TestCase):
+    def check_original(self, api_url, auth, responses):
+        module = route_module('media_api')
+        module.request.args = {'auth': auth}
+        app = Registrar()
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = dict(source_id=7, remote_id='23')
+
+        @contextmanager
+        def database():
+            yield db
+
+        config = dict(id=7, url='https://posts.example.test', api='danbooru', api_url=api_url)
+        display_source = Mock(return_value=BooruSource(config))
+        get_source = Mock(return_value=BooruSource(dict(config, auth_mode='bearer', api_key='fixture-key', cookie='session=fixture')))
+        module.register_media_routes(app, database=database, display_source=display_source, get_source=get_source,
+                                     read_setting=lambda *args: '0', refresh_expiring_media=Mock())
+        opener = Mock()
+        opener.open.side_effect = responses
+        with (patch.object(module, 'build_opener', return_value=opener) as build,
+              patch.object(module.governor, 'before'), patch.object(module.governor, 'observe')):
+            result = app.routes['GET', '/api/posts/<int:record_id>/original-status'](9)
+        return result, opener.open.call_args_list, get_source, build
+
+    def test_protected_page_uses_saved_auth_on_its_api_host(self):
+        url = 'https://posts.example.test/posts/23'
+        success = Mock(headers={'Content-Type': 'text/html'}, getcode=Mock(return_value=200))
+        response = Mock()
+        response.__enter__ = Mock(return_value=success)
+        response.__exit__ = Mock(return_value=False)
+        result, calls, get_source, build = self.check_original(
+            'https://posts.example.test', 'if_needed', [HTTPError(url, 401, 'Unauthorized', {}, None), response])
+        self.assertEqual(result['http_status'], 200)
+        self.assertEqual(result['credential_status'], 'sent')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].args[0].full_url, url)
+        self.assertIsNone(calls[0].args[0].get_header('Cookie'))
+        self.assertIsNone(calls[0].args[0].get_header('Authorization'))
+        self.assertEqual(calls[1].args[0].get_header('Cookie'), 'session=fixture')
+        self.assertEqual(calls[1].args[0].get_header('Authorization'), 'Bearer fixture-key')
+        self.assertNotIn('fixture', repr(result))
+        get_source.assert_called_once()
+        self.assertTrue(all(type(call.args[1]).__name__ == 'NoRedirects' for call in build.call_args_list))
+
+    def test_credentials_stay_off_site_when_page_and_api_hosts_differ(self):
+        result, calls, get_source, _ = self.check_original('https://api.example.test', 'if_needed', [
+            HTTPError('https://posts.example.test/posts/23', 302, 'Login', {'Location': 'https://login.example.test/login'}, None),
+        ])
+        self.assertEqual(result['http_status'], 302)
+        self.assertTrue(result['redirected'])
+        self.assertEqual(result['credential_status'], 'page_host_differs_from_api_host')
+        self.assertEqual(len(calls), 1)
+        get_source.assert_not_called()
+
+
 if __name__=='__main__':unittest.main()
