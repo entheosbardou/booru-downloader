@@ -14,8 +14,66 @@ JOB_COLUMNS = """j.id,j.kind,j.search_id,j.status,j.progress,j.total,j.message,j
     CASE WHEN j.kind='download' THEN (SELECT remote_id FROM posts WHERE id=j.download_post_id) END AS post_id"""
 
 
+def failure_source_attribution(db, source_ids):
+    placeholders = ','.join(['%s'] * len(source_ids))
+    cursor = db.raw_execute(f"""
+        WITH requested AS (
+            SELECT id, name FROM sources WHERE id IN ({placeholders})
+        ), failed AS (
+            SELECT s.source_id, j.download_post_id
+            FROM jobs j JOIN collection_sources s ON s.id=j.search_id
+            JOIN requested src ON src.id=s.source_id
+            WHERE j.status='error' AND s.deleted_at IS NULL
+        ), job_counts AS (
+            SELECT source_id, COUNT(*) AS failed_jobs,
+                   SUM(download_post_id IS NULL) AS jobs_without_post
+            FROM failed GROUP BY source_id
+        ), targets AS (
+            SELECT DISTINCT source_id, download_post_id FROM failed WHERE download_post_id IS NOT NULL
+        ), attribution_counts AS (
+            SELECT t.source_id, COUNT(*) AS unique_posts,
+                   SUM(p.source_text IS NULL) AS missing_null,
+                   SUM(p.source_text IS NOT NULL AND CHAR_LENGTH(p.source_text)=0) AS blank,
+                   SUM(COALESCE(REGEXP_LIKE(p.source_text,'^[[:space:]]+$'),0)) AS whitespace_only,
+                   SUM(COALESCE(REGEXP_LIKE(p.source_text,'[^[:space:]]'),0)) AS source_present,
+                   SUM(COALESCE(LOCATE('baraag.net',LOWER(p.source_text))>0,0)) AS contains_baraag,
+                   SUM(COALESCE(LOCATE('file://',LOWER(p.source_text))>0,0)) AS contains_file_uri
+            FROM targets t JOIN posts p ON p.id=t.download_post_id AND p.source_id=t.source_id
+            GROUP BY t.source_id
+        )
+        SELECT src.id AS source_id, src.name AS site_name,
+               COALESCE(j.failed_jobs,0) AS failed_jobs,
+               COALESCE(j.jobs_without_post,0) AS jobs_without_post,
+               COALESCE(a.unique_posts,0) AS unique_posts,
+               COALESCE(a.missing_null,0) AS missing_null, COALESCE(a.blank,0) AS blank,
+               COALESCE(a.whitespace_only,0) AS whitespace_only,
+               COALESCE(a.source_present,0) AS source_present,
+               COALESCE(a.contains_baraag,0) AS contains_baraag,
+               COALESCE(a.contains_file_uri,0) AS contains_file_uri
+        FROM requested src LEFT JOIN job_counts j ON j.source_id=src.id
+        LEFT JOIN attribution_counts a ON a.source_id=src.id
+        ORDER BY src.name,src.id
+    """, source_ids)
+    columns = [column[0] for column in cursor.description]
+    return [{key: (value if key == 'site_name' else int(value)) for key, value in zip(columns, row)}
+            for row in cursor.fetchall()]
+
+
 def register_state_routes(app, *, database, source_client, search_display_name,
                           read_setting, root, progress_guard, transfer_progress):
+    @app.get('/api/jobs/failures/source-attribution')
+    def failed_job_attribution():
+        values = request.args.getlist('source_id')
+        if not 1 <= len(values) <= 100 or any(not value.isascii() or not value.isdecimal() or len(value)>19
+                                                or not 1 <= int(value) < 2**63 for value in values):
+            raise ValueError('Supply between 1 and 100 valid source IDs.')
+        source_ids = tuple(dict.fromkeys(map(int, values)))
+        with database() as db:
+            rows = failure_source_attribution(db, source_ids)
+        found = {row['source_id'] for row in rows}
+        return jsonify(sites=rows, unknown_source_ids=[source_id for source_id in source_ids if source_id not in found],
+                       count_basis='Saved Source attribution for distinct posts with currently failed jobs')
+
     def legacy_jobs(db):
         return db.execute(f'''SELECT {JOB_COLUMNS}
           FROM jobs j JOIN searches s ON s.id=j.search_id

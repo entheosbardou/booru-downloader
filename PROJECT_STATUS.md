@@ -1,5 +1,16 @@
 # Project status
 
+## Saved Source attribution across failed posts (December 4, 2026)
+
+- Booru now has a candidate `GET /api/jobs/failures/source-attribution` endpoint. It groups existing failed jobs by site, counts distinct posts, and classifies their saved `posts.source_text` values. The endpoint avoids exporting post records or attribution URLs for a count request. The staged Booru Manager tool calls the endpoint once with the requested site IDs.
+- The candidate query matched the earlier Danbooru and yande.re counts against production MySQL in a read-only transaction in 95 ms. Compilation, JavaScript syntax, Compose validation, an isolated Flask request check, a clean image build, and 49 isolated tests passed. Candidate `booru-downloader:failure-source-attribution` is on `linux-docker` at `sha256:181576915e82b7dc07d72121f5b5caaae7a2b014f6158dc7cf0db99cb0de6ed9`. Production deployment and Booru Manager registration are pending. No schema change is required.
+
+## Booru Manager context and failure breakdown (December 4, 2026)
+
+- Booru Manager's prompt and tool descriptions now spell out job IDs, local post record IDs, external post IDs, site IDs, search IDs, and collection IDs. Booru Manager exposes the existing Booru API's saved `source` text as `saved_source_attribution` in specific post lookups and by opt-in on saved-post pages. `original_url` remains the post page link. The Danbooru #12641053 test used Booru's saved metadata, with the current Statistics section unverified. Global saved-post ID lookup still returns HTTP 500 in production. Collection-scoped lookup works for this record.
+- The dedicated `booru-qwen35-9b` llama.cpp preset allocates 65,536 tokens for one slot, with single-device Vulkan placement on the available Radeon RX 6600 XT and automatic fitting enabled. A 36,013-token synthetic request completed without truncation. The RX 580 disappeared from Vulkan after a device-loss error during an initial split-GPU test. Only the Booru preset was changed. An exported failure-summary chat required 35,016 tokens after fetching individual job pages and exceeded the former 16,384-token context.
+- The private Open WebUI profile now summarizes all current failed jobs by site, recorded error category, and collection without putting individual job records into the model context. Live verification reconciled all three breakdowns against 226 failed jobs. A separate native inference replay selected the registered tool once and summarized all 220 jobs present at the time of that replay. This uses Booru's existing APIs.
+
 ## Reusing byte-identical downloads (December 4, 2026)
 
 - New transfers are staged until validation finishes. The worker verifies the on-disk SHA-256 of an existing copy anywhere under the download root, links the post to that file, and discards the staged copy. One verified file can serve posts across sites, saved searches, and ratings. The existing physical path remains the Gallery placement. Downloads still transfer their bytes, and existing copies remain available for Gallery deduplication.

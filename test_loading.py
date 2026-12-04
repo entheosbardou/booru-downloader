@@ -10,7 +10,7 @@ import sys
 import threading
 import types
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -50,6 +50,40 @@ class SearchIsolationTests(unittest.TestCase):
         clients,unavailable=prepare_sites(None,[1,2,3],source,tags='test')
         self.assertEqual(set(clients)-set(unavailable),{1,3})
         self.assertEqual(unavailable,{2:'credentials unavailable'})
+
+
+class FailureAttributionTests(unittest.TestCase):
+    def test_summary_deduplicates_posts_and_preserves_source_categories(self):
+        import re
+
+        module = route_module('state_api')
+        with closing(sqlite3.connect(':memory:')) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.create_function('CHAR_LENGTH', 1, lambda value: len(value) if value is not None else None)
+            connection.create_function('REGEXP_LIKE', 2, lambda value, pattern: (
+                int(bool(re.search(pattern.replace('[[:space:]]', r'\s').replace('[^[:space:]]', r'\S'), value)))
+                if value is not None else None
+            ))
+            connection.create_function('LOCATE', 2, lambda text, value: value.find(text) + 1 if value is not None else None)
+            connection.executescript("""
+                CREATE TABLE sources (id INTEGER, name TEXT);
+                CREATE TABLE collection_sources (id INTEGER, source_id INTEGER, deleted_at TEXT);
+                CREATE TABLE jobs (search_id INTEGER, download_post_id INTEGER, status TEXT);
+                CREATE TABLE posts (id INTEGER, source_id INTEGER, source_text TEXT);
+                INSERT INTO sources VALUES (2,'Example'),(3,'Empty');
+                INSERT INTO collection_sources VALUES (10,2,NULL),(11,2,'deleted');
+                INSERT INTO posts VALUES (1,2,'https://baraag.net/example'),(2,2,''),(3,2,char(9)),
+                    (4,2,'file:///example'),(5,2,NULL),(6,2,'ignored');
+                INSERT INTO jobs VALUES (10,1,'error'),(10,1,'error'),(10,2,'error'),(10,3,'error'),
+                    (10,4,'error'),(10,5,'error'),(10,NULL,'error'),(10,6,'done'),(11,6,'error');
+            """)
+            db = types.SimpleNamespace(raw_execute=lambda sql, params: connection.execute(sql.replace('%s', '?'), params))
+            rows = module.failure_source_attribution(db, (2, 3))
+        by_site = {row['site_name']: row for row in rows}
+        self.assertEqual(by_site['Empty']['unique_posts'], 0)
+        self.assertEqual(by_site['Example'], dict(source_id=2, site_name='Example', failed_jobs=7,
+            jobs_without_post=1, unique_posts=5, missing_null=1, blank=1, whitespace_only=1,
+            source_present=2, contains_baraag=1, contains_file_uri=1))
 
 
 class CatalogTests(unittest.TestCase):
