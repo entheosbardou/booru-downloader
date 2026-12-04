@@ -1328,6 +1328,69 @@ def download_new_file(job, payload):
                 transfer_file(job, payload, post, client, error_target, algorithm, expected, delay, verify=False)
 
 
+def reuse_verified_download(db, post_id, sha256, size):
+    file_record = db.raw_execute('SELECT id FROM files WHERE sha256=%s FOR UPDATE', (sha256,)).fetchone()
+    if file_record is None:
+        return None
+    file_id = file_record[0]
+    locations = db.raw_execute("""
+        SELECT l.id,CONCAT(TRIM(TRAILING '/' FROM r.configured_path),'/',l.relative_path)
+        FROM file_locations l JOIN storage_roots r ON r.id=l.storage_root_id
+        WHERE l.file_id=%s AND l.status='present' AND r.enabled=1 ORDER BY l.id
+    """, (file_id,)).fetchall()
+    for location_id, stored_path in locations:
+        path = Path(stored_path)
+        if not path.is_relative_to(ROOT):
+            continue
+        relative = path.relative_to(ROOT)
+        if any(part.casefold() == 'checksum error' for part in relative.parts[:-1]):
+            continue
+        current = db.raw_execute("""
+            SELECT id FROM file_locations WHERE id=%s AND file_id=%s AND status='present' AND relative_path=%s
+            FOR UPDATE
+        """, (location_id, file_id, relative.as_posix())).fetchone()
+        if current is None:
+            continue
+        try:
+            if path.resolve() != path or not path.is_file() or path.stat().st_size != size:
+                continue
+            if digest(path, 'sha256') != sha256:
+                continue
+        except OSError:
+            continue
+        db.link_download_file(post_id, file_id)
+        return path
+    return None
+
+
+def finish_download(job, payload, client, target, staged, *, verify=True):
+    check_stop(job['id'])
+    incoming = staged or target
+    local_md5 = digest(incoming)
+    sha256 = digest(incoming, 'sha256')
+    size = incoming.stat().st_size
+    with file_lock(('download-content', sha256)):
+        if staged is not None and verify:
+            with database() as db:
+                reused = reuse_verified_download(db, payload['id'], sha256, size)
+                if reused is not None:
+                    complete_download_job(db, job, client, reused, transferred=True, linked=True)
+                    return reused
+        if staged is not None:
+            staged.replace(target)
+        with database() as db:
+            db.record_download(payload['id'], str(target), local_md5, time.time(), sha256=sha256, size=size)
+            complete_download_job(db, job, client, target, transferred=staged is not None)
+    return target
+
+
+def complete_download_job(db, job, client, path, *, transferred, linked=False):
+    if transferred:
+        db.raw_execute('UPDATE source_runtime SET backoff_until=NULL,consecutive_failures=0 WHERE source_id=%s AND backoff_until<=UTC_TIMESTAMP(6)', (client.id,))
+    message = f'Linked to saved file: {path.name}' if linked else f'Saved {path.name}'
+    db.execute("UPDATE jobs SET status='done',progress=1,message=? WHERE id=?", (message, job['id']))
+
+
 def transfer_file(job, payload, post, client, target, algorithm, expected, delay, verify=True):
     check_stop(job['id'])
     if target.is_symlink():
@@ -1335,6 +1398,7 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
     with database() as db:
         previous = db.execute('SELECT md5 FROM downloads WHERE post_id=? AND path=?', (payload['id'], str(target))).fetchone()
     reusable = target.is_file() and ((expected and digest(target, algorithm) == expected) or (not expected and previous and digest(target) == previous[0]))
+    staged = None
     if not reusable:
         if not post.get('file_url'):
             raise ValueError(MISSING_ORIGINAL)
@@ -1386,7 +1450,7 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
                             last_progress = now
                 if (verify and ((expected and hasher.hexdigest() != expected) or (post.get('file_size') and size != post['file_size']) or (length and size != length))) or size == 0:
                     raise ValueError('Downloaded file failed checksum/size verification.')
-                partial.replace(target)
+                staged = partial
                 break
             except (Stopped,RateLimited,Deferred):
                 raise
@@ -1410,13 +1474,13 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
                 if attempt == int(job['max_attempts'])-1:
                     raise
             finally:
-                partial.unlink(missing_ok=True)
-    local_md5 = digest(target)
-    with database() as db:
-        db.record_download(payload['id'], str(target), local_md5, time.time(), sha256=digest(target,'sha256'),size=target.stat().st_size)
-        if not reusable:
-            db.raw_execute('UPDATE source_runtime SET backoff_until=NULL,consecutive_failures=0 WHERE source_id=%s AND backoff_until<=UTC_TIMESTAMP(6)',(client.id,))
-        db.execute("UPDATE jobs SET status='done',progress=1,message=? WHERE id=?",(f'Saved {target.name}',job['id']))
+                if staged is None:
+                    partial.unlink(missing_ok=True)
+    try:
+        target = finish_download(job, payload, client, target, staged, verify=verify)
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
     clear_transfer_progress(job['id'])
     try:
         generate_thumbnail(target)

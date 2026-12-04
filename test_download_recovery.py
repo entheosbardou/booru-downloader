@@ -36,6 +36,7 @@ class DownloadRecoveryTests(TestCase):
         record = dict(remote_id='42', source_id=1, file_url=url, file_ext='png' if url else '',
                       md5=self.md5 if url else '')
         db.execute.return_value.fetchone.side_effect = [record, {'source_id': 1, 'tags': 'fixture'}, None]
+        db.raw_execute.return_value.fetchone.return_value = None
         opener = Mock()
         build_opener = Mock(return_value=opener)
 
@@ -65,6 +66,56 @@ class DownloadRecoveryTests(TestCase):
         if lookup:
             lookup.assert_called_once()
         return [(call.args[0].get_method(), call.args[0].full_url) for call in opener.open.call_args_list]
+
+    def test_identical_download_reuses_verified_copy_across_collections_and_ratings(self):
+        app = self.worker
+        db = Mock()
+        collection = self.root / 'collection'
+        existing = collection / 'first-site' / 'nsfw' / 'original.png'
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(self.image)
+        target = self.root / 'other-collection' / 'second-site' / 'sfw' / 'duplicate.png'
+        staged = self.root / 'incoming.part'
+        staged.write_bytes(self.image)
+        db.raw_execute.return_value.fetchone.side_effect = [(10,), (20,)]
+        db.raw_execute.return_value.fetchall.return_value = [(20, str(existing))]
+
+        with patch.multiple(app, database=lambda: nullcontext(db), check_stop=Mock()):
+            saved = app.finish_download({'id': 3}, {'id': 5}, Mock(id=1), target, staged)
+
+        self.assertEqual(saved, existing)
+        db.link_download_file.assert_called_once_with(5, 10)
+        db.record_download.assert_not_called()
+        self.assertFalse(target.exists())
+        self.assertEqual(existing.read_bytes(), self.image)
+
+    def test_download_ignores_unusable_candidates(self):
+        app = self.worker
+        collection = self.root / 'collection'
+        target = collection / 'second-site' / 'nsfw' / 'new.png'
+        target.parent.mkdir(parents=True)
+        for index, (parent, contents) in enumerate([
+            (collection / 'checksum error' / 'first-site' / 'nsfw', self.image),
+            (collection / 'first-site' / 'nsfw', b'x' * len(self.image)),
+        ]):
+            with self.subTest(parent=parent):
+                existing = parent / 'original.png'
+                existing.parent.mkdir(parents=True)
+                existing.write_bytes(contents)
+                staged = self.root / f'incoming-{index}.part'
+                staged.write_bytes(self.image)
+                db = Mock()
+                db.raw_execute.return_value.fetchone.side_effect = [(10,), (20,)]
+                db.raw_execute.return_value.fetchall.return_value = [(20, str(existing))]
+
+                with patch.multiple(app, database=lambda: nullcontext(db), check_stop=Mock()):
+                    saved = app.finish_download({'id': 3}, {'id': 5}, Mock(id=1), target, staged)
+
+                self.assertEqual(saved, target)
+                self.assertEqual(target.read_bytes(), self.image)
+                self.assertEqual(existing.read_bytes(), contents)
+                db.link_download_file.assert_not_called()
+                db.record_download.assert_called_once()
 
     def test_e621_legacy_and_current_originals(self):
         client = BooruSource({'api': 'e621', 'url': 'https://e621.net'})

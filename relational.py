@@ -283,10 +283,20 @@ class Relational:
         if sha256 and r:
             self.raw_execute('UPDATE files SET sha256=%s,md5=%s,size_bytes=%s,verified_at=%s WHERE id=%s',(sha256,md5,size,utc(completed),fid))
         self.raw_execute('INSERT INTO file_locations(file_id,storage_root_id,relative_path,path_hash,downloaded_at) VALUES(%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE file_id=VALUES(file_id),status=\'present\',downloaded_at=VALUES(downloaded_at)',(fid,root,relative,path_hash,utc(completed)))
-        mid=self.raw_execute("SELECT id FROM post_media WHERE post_id=%s AND media_role='original' AND position=0",(post_id,)).fetchone()[0]
-        link = self.raw_execute('INSERT IGNORE INTO media_files VALUES(%s,%s)',(mid,fid))
-        if not previous or previous[0] != fid or previous[1] != 'present' or link.rowcount:
+        linked = self.link_download_file(post_id, fid, refresh_counts=False)
+        if not previous or previous[0] != fid or previous[1] != 'present' or linked:
             enqueue_files(self, {fid, previous[0]} if previous else {fid})
+
+    def link_download_file(self, post_id, file_id, *, refresh_counts=True):
+        media_id = self.raw_execute("""
+            SELECT id FROM post_media WHERE post_id=%s AND media_role='original' AND position=0
+        """, (post_id,)).fetchone()[0]
+        linked = self.raw_execute('INSERT IGNORE INTO media_files VALUES(%s,%s)', (media_id, file_id)).rowcount
+        if linked and refresh_counts:
+            pending = self.raw_execute('INSERT IGNORE INTO download_count_pending(post_id) VALUES(%s)', (post_id,))
+            if pending.rowcount:
+                self.download_counts_dirty = True
+        return linked
 
     def missing_download(self,post_id,path):
         locations = self.raw_execute("""SELECT l.id,l.file_id

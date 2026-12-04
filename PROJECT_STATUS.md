@@ -1,5 +1,10 @@
 # Project status
 
+## Reusing byte-identical downloads (December 4, 2026)
+
+- New transfers are staged until validation finishes. The worker verifies the on-disk SHA-256 of an existing copy anywhere under the download root, links the post to that file, and discards the staged copy. One verified file can serve posts across sites, saved searches, and ratings. The existing physical path remains the Gallery placement. Downloads still transfer their bytes, and existing copies remain available for Gallery deduplication.
+- Python compilation, JavaScript syntax, Compose validation, 48 isolated tests, and a clean build passed. An isolated MySQL 8.0.46 run verified that concurrent downloads across collections and ratings kept one copy, and one skip removed three posts from four saved results and deleted the file. The candidate on `linux-docker` is `booru-downloader:reuse-identical-downloads-global` (`sha256:87d419441a6d44fc832c5db7b7333f8eb5877816eebc1a3289ff4d794e877870`). Download reuse deployment is pending. No schema change is required.
+
 ## Skip posts linked through shared files (December 4, 2026)
 
 - **Skip post** discovers every saved post connected through shared file records, including posts linked indirectly. It skips those posts across saved searches, clears their pending downloads, and deletes the files at all recorded locations once their last post link is removed. The result reports affected posts, saved results, download jobs, and files deleted. This applies to future skips.
