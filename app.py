@@ -836,37 +836,50 @@ def failures():
     return jsonify(failures=result, total=total, page=page, total_pages=pages)
 
 
-def remove_skipped_post_files(db, record_id):
+def remove_skipped_post_files(db, record_id, skip_targets):
     file_ids = db.raw_execute("""
         SELECT DISTINCT mf.file_id FROM media_files mf JOIN post_media m ON m.id=mf.media_id
         WHERE m.post_id=%s ORDER BY mf.file_id
     """, (record_id,)).fetchall()
-    deleted = shared = 0
+    files = []
+    paths_to_delete = []
+    shared = 0
     for (file_id,) in file_ids:
         # Serialize with downloads that are linking another post to this file.
         db.raw_execute('SELECT id FROM files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
-        other_post = db.raw_execute("""
-            SELECT 1 FROM media_files mf JOIN post_media m ON m.id=mf.media_id
-            WHERE mf.file_id=%s AND m.post_id<>%s LIMIT 1
-        """, (file_id, record_id)).fetchone()
+        other_posts = db.raw_execute("""
+            SELECT DISTINCT m.post_id FROM media_files mf JOIN post_media m ON m.id=mf.media_id
+            WHERE mf.file_id=%s AND m.post_id<>%s
+        """, (file_id, record_id)).fetchall()
+        if skip_targets is not None and any(post_id not in skip_targets for (post_id,) in other_posts):
+            raise ValueError('Shared file links changed during the skip. Retry to include the newly linked posts.')
         locations = db.raw_execute("""
-            SELECT CONCAT(TRIM(TRAILING '/' FROM r.configured_path),'/',l.relative_path)
+            SELECT CONCAT(TRIM(TRAILING '/' FROM r.configured_path),'/',l.relative_path),l.status
             FROM file_locations l JOIN storage_roots r ON r.id=l.storage_root_id
-            WHERE l.file_id=%s AND l.status='present'
+            WHERE l.file_id=%s
         """, (file_id,)).fetchall()
-        if other_post:
-            shared += len(locations)
+        if other_posts:
+            shared += sum(status == 'present' for _, status in locations)
         else:
-            for (stored_path,) in locations:
+            for stored_path, status in locations:
+                if skip_targets is None and status != 'present':
+                    continue
                 path = destination(stored_path)
                 if path == ROOT or path != Path(stored_path):
                     raise ValueError('A saved file path is unsafe. The post could not be skipped.')
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                else:
-                    deleted += 1
+                paths_to_delete.append(path)
+        files.append((file_id, bool(other_posts)))
+
+    deleted = 0
+    for path in paths_to_delete:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        else:
+            deleted += 1
+    for file_id, shared_with_other_posts in files:
+        if not shared_with_other_posts:
             db.raw_execute("""
                 UPDATE file_locations SET status='missing',last_checked_at=UTC_TIMESTAMP(6)
                 WHERE file_id=%s AND status='present'
@@ -880,13 +893,30 @@ def remove_skipped_post_files(db, record_id):
 
 @app.post('/api/posts/<int:record_id>/skip')
 def skip_post(record_id):
-    result = skip_saved_post(record_id)
-    if result is None:
+    targets = linked_removal_posts([record_id])
+    target_ids = set(targets)
+    totals = dict(removed_results=0, cleared_downloads=0, stopping_downloads=0, deleted_files=0)
+    removed = []
+    result = None
+    # Keep the starting post and bridge posts linked until their descendants have been handled.
+    for target in reversed(targets):
+        try:
+            result = skip_saved_post(target, skip_targets=target_ids)
+        except (OperationalError, OSError, ValueError) as error:
+            app.logger.warning('Linked skip interrupted at post %s', target)
+            message = str(error) if isinstance(error, ValueError) else 'Could not finish skipping a post. Retry from the starting post.'
+            return jsonify(skipped=False, removed=removed, error=message, **totals)
+        if result is not None:
+            removed.append(target)
+            for field in totals:
+                totals[field] += result[field]
+    if result is None and not removed:
         abort(404)
-    return jsonify(result)
+    return jsonify(skipped=True, already_skipped=bool(result and result['already_skipped']),
+                   removed=removed, shared_files=0, **totals)
 
 
-def skip_saved_post(record_id):
+def skip_saved_post(record_id, *, skip_targets=None):
     lock = file_lock('shared-download-'+str(record_id))
     if lock.locked():
         with database() as db:
@@ -911,7 +941,7 @@ def skip_saved_post(record_id):
           WHERE kind='download' AND download_post_id=? AND status IN ('queued','error','stopped')""",(record_id,)).rowcount
         stopping = db.execute("""UPDATE jobs SET cancel=1,message='Post skipped by user; stopping download'
           WHERE kind='download' AND download_post_id=? AND status='running'""",(record_id,)).rowcount
-        deleted_files, shared_files = remove_skipped_post_files(db, record_id)
+        deleted_files, shared_files = remove_skipped_post_files(db, record_id, skip_targets)
     WAKE.set()
     return dict(skipped=True,already_skipped=already_skipped,
                 removed_results=len(linked),cleared_downloads=cleared,
@@ -929,8 +959,12 @@ def selected_post_ids():
 
 @app.post('/api/posts/removal-targets')
 def removal_targets():
-    pending_posts = set(selected_post_ids())
-    posts = pending_posts.copy()
+    return jsonify(ids=sorted(linked_removal_posts(selected_post_ids())))
+
+
+def linked_removal_posts(record_ids):
+    posts = dict.fromkeys(record_ids)
+    pending_posts = set(posts)
     files = set()
     with database() as db:
         while pending_posts:
@@ -953,9 +987,9 @@ def removal_targets():
                     JOIN post_media pm ON pm.id=mf.media_id WHERE mf.file_id IN ({marks})
                 """, batch).fetchall()
                 linked_posts.update(post_id for (post_id,) in rows)
-            pending_posts = linked_posts - posts
-            posts.update(pending_posts)
-    return jsonify(ids=sorted(posts))
+            pending_posts = linked_posts.difference(posts)
+            posts.update(dict.fromkeys(sorted(pending_posts)))
+    return list(posts)
 
 
 @app.post('/api/posts/remove-selected')

@@ -1,5 +1,10 @@
 # Project status
 
+## Skip posts linked through shared files (December 4, 2026)
+
+- **Skip post** discovers every saved post connected through shared file records, including posts linked indirectly. It skips those posts across saved searches, clears their pending downloads, and deletes the files at all recorded locations once their last post link is removed. The result reports affected posts, saved results, download jobs, and files deleted. This applies to future skips.
+- Clean build on `linux-docker` produced `booru-downloader:skip-linked-posts` (`sha256:34c7fa0395f9c2f6bb60621716247d8689f13db5e344c5b92fb2b6d05f624c7e`). Python compilation, JavaScript syntax and behavior checks, Compose validation, and 46 isolated tests passed. An isolated MySQL 8.0.46 run verified indirect links, multiple stored copies, saved-result tallies, queued downloads, protection against changed links, and retrying a completed skip. Production deployment is pending. No schema change is required.
+
 ## Booru Manager and original-post checks (December 3, 2026)
 
 - Booru Manager now searches the full saved library for collections with undownloaded posts and an inclusive total-post range. A new Open WebUI chat replayed the original 4,000–10,000 question and returned all five matches from 72 collections with one tool call. The results use Booru's recorded totals. The previous chat exhausted the model context after 42 tool calls while guessing collection IDs.
