@@ -288,21 +288,53 @@ function renderSiteForm(site,prefix,mainId,advancedId){
   input.value=JSON.stringify(site.query_aliases||{},null,2);
   label.append(input);
   $(advancedId).append(label);
+  const resetLabel=el('label','Reset crawl positions for changed aliases (keep saved posts)');
+  const reset=el('input');
+  reset.type='checkbox';
+  reset.id=prefix+'reset_alias_crawl_positions';
+  resetLabel.prepend(reset);
+  if(site.id)$(advancedId).append(resetLabel);
   const adapter=$(prefix+'api');
-  const showAliases=()=>{label.classList.toggle('hidden',adapter.value!=='eshuushuu')};
+  const showAliases=()=>{
+    const hidden=adapter.value!=='eshuushuu';
+    label.classList.toggle('hidden',hidden);
+    resetLabel.classList.toggle('hidden',hidden);
+  };
   adapter.addEventListener('change',showAliases);
   showAliases();
 }
 function editSite(id){editingSite=id;$('site-add-panel').classList.add('hidden');$('site-edit-panel').classList.remove('hidden');const site=state.sources.find(s=>s.id===id)||{name:'',url:'',api:'moebooru',enabled:true,min_delay:2,download_interval:0,auth_mode:'auto',api_key_name:'api_key',query_param:'q',page_param:'page',limit_param:'limit',page_base:1};renderSiteForm(site,'profile-','site-fields','site-advanced');$('site-access').classList.toggle('access-confirmed',site.last_test?.nsfw_available===true||site.access?.nsfw==='Not offered');$('site-access').replaceChildren(el('strong','NSFW access: '+(site.last_test?.nsfw_available===true?'Available · metadata verified':site.access?.nsfw||'Unverified')),el('br'),el('span',site.last_test?.nsfw_available===true?'NSFW metadata and an original URL are accessible with the saved settings. Individual posts may still require additional account permissions.':site.access?.detail||'Check this site’s published API and account requirements.'));if(site.access?.reference){const ref=el('a',' Site documentation ↗');ref.href=site.access.reference;ref.target='_blank';ref.rel='noopener noreferrer';$('site-access').append(ref)}$('site-notes').textContent=site.notes||'For custom JSON APIs, map standard fields (id, file_url, preview_url, tags, rating, width, height, file_size, md5) to response field paths. API keys belong in credential fields, not query parameters.';$('site-test').disabled=!id;$('site-remove').disabled=!id;$('site-test-result').textContent=site.last_test?.message||''}
 function addSite(){editingSite=null;$('site-edit-panel').classList.add('hidden');$('site-add-panel').classList.remove('hidden');renderSiteForm({name:'',url:'',api:'moebooru',enabled:true,min_delay:2,download_interval:0,auth_mode:'auto',api_key_name:'api_key',query_param:'q',page_param:'page',limit_param:'limit',page_base:1},'add-profile-','site-add-fields','site-add-advanced');$('add-profile-name').focus()}
-function collectSiteForm(prefix){const body={};for(const [key,title,type] of [...profileFields,...advancedFields]){const input=$(prefix+key);body[key]=type==='checkbox'?input.checked:type==='json'?JSON.parse(input.value||'{}'):type==='number'?(['min_delay','download_interval'].includes(key)?(Number(input.value)>0?60/Number(input.value):0):Number(input.value)):input.value.trim()}if(body.api==='eshuushuu')body.query_aliases=JSON.parse($(prefix+'query_aliases').value||'{}');return body}
+function collectSiteForm(prefix){
+  const body={};
+  for(const [key,,type] of [...profileFields,...advancedFields]){
+    const input=$(prefix+key);
+    body[key]=type==='checkbox'?input.checked:type==='json'?JSON.parse(input.value||'{}'):type==='number'?(['min_delay','download_interval'].includes(key)?(Number(input.value)>0?60/Number(input.value):0):Number(input.value)):input.value.trim();
+  }
+  if(body.api==='eshuushuu'){
+    body.query_aliases=JSON.parse($(prefix+'query_aliases').value||'{}');
+    body.reset_alias_crawl_positions=!!$(prefix+'reset_alias_crawl_positions')?.checked;
+  }
+  return body;
+}
 
 $('sites-toggle').onclick=()=>{$('sites-panel').classList.toggle('hidden');if(!$('sites-panel').classList.contains('hidden'))editSite(Number($('site-edit-select').value));};
 $('sites-close').onclick=()=>$('sites-panel').classList.add('hidden');
 $('site-edit-select').onchange=()=>editSite(Number($('site-edit-select').value));
 $('site-add').onclick=addSite;
 $('site-add-cancel').onclick=()=>editSite(Number($('site-edit-select').value));
-$('site-form').onsubmit=async event=>{event.preventDefault();if(!editingSite){toast('Choose a saved site to edit.',true);return}try{const body=collectSiteForm('profile-');const result=await api('/sources/'+editingSite,body);await refresh();$('site-edit-select').value=result.id;editSite(result.id);toast('Site changes saved.')}catch(e){toast(e.message,true)}};
+$('site-form').onsubmit=async event=>{
+  event.preventDefault();
+  if(!editingSite){toast('Choose a saved site to edit.',true);return}
+  try{
+    const result=await api('/sources/'+editingSite,collectSiteForm('profile-'));
+    await refresh();
+    $('site-edit-select').value=result.id;
+    editSite(result.id);
+    const reset=result.reset_alias_crawl_positions;
+    toast(reset?reset+' crawl positions reset. Resume the affected searches to crawl from the beginning.':'Site changes saved.');
+  }catch(e){toast(e.message,true)}
+};
 $('site-add-form').onsubmit=async event=>{event.preventDefault();try{const body=collectSiteForm('add-profile-');const result=await api('/sources',body);await refresh();$('site-edit-select').value=result.id;editSite(result.id);toast('New site created.')}catch(e){toast(e.message,true)}};
 $('site-remove').onclick=async()=>{const id=editingSite;if(!id)return;const result=await action(()=>api(`/sources/${id}/remove`,{}));if(!result)return;chosenSites.delete(id);const first=state.sources[0];$('site-edit-select').value=first?.id||'';editSite(first?.id||null);toast('Site removed from active use. Historical searches, posts, and file records remain. Operational settings and credentials were removed.')} ;
 $('site-test').onclick=async()=>{const button=$('site-test');button.disabled=true;$('site-test-result').textContent='Checking saved connection…';try{const result=await api(`/sources/${editingSite}/test`,{});$('site-test-result').textContent=result.message;await refresh();editSite(editingSite)}catch(e){$('site-test-result').textContent=e.message}finally{button.disabled=false}};

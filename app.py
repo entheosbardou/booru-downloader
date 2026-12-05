@@ -280,6 +280,7 @@ def save_source(source_id=None):
                'user_agent', 'min_delay', 'download_interval', 'requires_credentials', 'enabled',
                'mapping', 'query_aliases', 'extra_params', 'response_path', 'auth_mode', 'api_key_name',
                'query_param', 'page_param', 'limit_param', 'page_base')
+    reset_count = 0
     with file_lock(f'sankaku-session-{source_id}'), database() as db:
         db.execute('BEGIN IMMEDIATE')
         if source_id and db.execute('SELECT deleted_at FROM sources WHERE id=?',(source_id,)).fetchone() and db.execute('SELECT deleted_at FROM sources WHERE id=?',(source_id,)).fetchone()[0] is not None:
@@ -299,13 +300,28 @@ def save_source(source_id=None):
                 config[key] = str(body[key])
         client = BooruSource(config)
         if old and old.api == client.api == 'eshuushuu' and old.query_aliases != client.query_aliases:
-            saved_queries = db.raw_execute('''SELECT DISTINCT s.tags FROM collection_sources s
-                WHERE s.source_id=%s AND (s.complete=1 OR s.page_offset>0 OR s.cursor IS NOT NULL
-                  OR EXISTS (SELECT 1 FROM crawl_refresh_checkpoints r WHERE r.search_id=s.id)
-                  OR EXISTS (SELECT 1 FROM jobs j WHERE j.search_id=s.id AND j.kind='crawl'
-                        AND j.status IN ('queued','running')))''', (source_id,)).fetchall()
-            if any(old.eshuushuu_query(tags) != client.eshuushuu_query(tags) for tags, in saved_queries):
-                raise ValueError('A changed alias affects a search with saved progress or an active crawl.')
+            searches = db.raw_execute('''SELECT s.id, s.tags,
+                    (s.complete=1 OR s.page_offset>0 OR s.cursor IS NOT NULL
+                     OR EXISTS (SELECT 1 FROM crawl_refresh_checkpoints r WHERE r.search_id=s.id)) AS has_progress,
+                    EXISTS (SELECT 1 FROM jobs j WHERE j.search_id=s.id AND j.kind='crawl'
+                            AND j.status IN ('queued','running')) AS busy
+                FROM collection_sources s WHERE s.source_id=%s''', (source_id,)).fetchall()
+            changed = [(sid, has_progress, busy) for sid, tags, has_progress, busy in searches
+                       if old.eshuushuu_query(tags) != client.eshuushuu_query(tags)]
+            if any(busy for _, _, busy in changed):
+                raise ValueError('Stop the queued or running E-Shuushuu crawls for the changed searches before saving.')
+            reset_ids = [sid for sid, has_progress, _ in changed if has_progress]
+            if reset_ids:
+                if body.get('reset_alias_crawl_positions') is not True:
+                    raise ValueError('Select “Reset crawl positions for changed aliases” to save. Saved posts are kept.')
+                placeholders = ','.join('%s' for _ in reset_ids)
+                db.raw_execute(f"""UPDATE collection_sources SET cursor=NULL, page_offset=0,
+                    page_signature='', complete=0 WHERE id IN ({placeholders})""", reset_ids)
+                db.raw_execute(f'DELETE FROM crawl_refresh_checkpoints WHERE search_id IN ({placeholders})', reset_ids)
+                # Preserve job history while preventing retries from reusing a superseded crawl.
+                db.raw_execute(f"""UPDATE jobs SET status='cleared' WHERE search_id IN ({placeholders})
+                    AND kind='crawl' AND status IN ('error','stopped')""", reset_ids)
+                reset_count = len(reset_ids)
         if old and old.api_url != client.api_url:
             if not body.get('api_key'):
                 config.pop('api_key', None)
@@ -325,7 +341,7 @@ def save_source(source_id=None):
             db.execute('DELETE FROM source_checks WHERE source_id=?', (source_id,))
         if not client.enabled:
             db.execute("UPDATE jobs SET cancel=1,status=CASE WHEN status='queued' THEN 'stopped' ELSE status END WHERE status IN ('queued','running') AND search_id IN (SELECT id FROM searches WHERE source_id=?)", (source_id,))
-    return jsonify(id=source_id)
+    return jsonify(id=source_id, reset_alias_crawl_positions=reset_count)
 
 
 @app.post('/api/sources/<int:source_id>/remove')

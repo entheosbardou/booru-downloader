@@ -248,30 +248,68 @@ class SearchTagValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'positive tag IDs'):
             BooruSource(dict(api='eshuushuu', url='https://example.test', query_aliases={'character': '*'}))
 
-    def test_eshuushuu_site_alias_save_preserves_existing_crawl_progress(self):
+    def test_eshuushuu_alias_change_resets_only_confirmed_idle_crawls(self):
         work = self.enterContext(TemporaryDirectory())
         with patch.dict(os.environ, {'DISABLE_WORKER': '1', 'DATA_DIR': work}), patch('mysql_store.startup'):
             import app
 
         profile = BooruSource(dict(id=2, api='eshuushuu', url='https://example.test',
                                   mapping={'id': 'post.id'}))
-        db = Mock()
-        db.execute.return_value.fetchone.return_value = (None,)
-        db.save_source.return_value = 2
-        request = {'query_aliases': {'Character_(series)': '18,22'}}
-        with patch.object(app, 'database', lambda: nullcontext(db)), patch.object(app, 'get_source', return_value=profile):
-            db.raw_execute.return_value.fetchall.return_value = []
-            result = app.app.test_client().post('/api/sources/2', json=request)
-            self.assertEqual(result.status_code, 200, result.get_data(as_text=True))
-            saved = db.save_source.call_args.args[1]
-            self.assertEqual(saved['mapping'], {'id': 'post.id', 'eshuushuu-tag:character (series)': '18,22'})
+        class Connection(sqlite3.Connection):
+            save_source = Mock(return_value=2)
 
-            db.save_source.reset_mock()
-            db.raw_execute.return_value.fetchall.return_value = [('character_(series)',)]
-            result = app.app.test_client().post('/api/sources/2', json=request)
-            self.assertEqual(result.status_code, 400)
-            self.assertIn('saved progress', result.json['error'])
-            db.save_source.assert_not_called()
+            def raw_execute(self, sql, params):
+                return self.execute(sql.replace('%s', '?'), params)
+
+        with closing(sqlite3.connect(':memory:', factory=Connection)) as db:
+            db.executescript("""
+                CREATE TABLE sources(id, deleted_at);
+                INSERT INTO sources VALUES(2,NULL);
+                CREATE TABLE collection_sources(id, source_id, tags, cursor, page_offset, page_signature, complete);
+                INSERT INTO collection_sources VALUES
+                    (1,2,'character_(series)','10',3,'old',1),
+                    (2,2,'unrelated','20',4,'other',1),
+                    (3,3,'character_(series)','30',5,'other site',1);
+                CREATE TABLE crawl_refresh_checkpoints(search_id);
+                INSERT INTO crawl_refresh_checkpoints VALUES(1),(2);
+                CREATE TABLE jobs(search_id, kind, status);
+                INSERT INTO jobs VALUES(1,'crawl','running'),(1,'download','error'),(2,'crawl','error');
+                CREATE TABLE collection_posts(search_id,post_id);
+                INSERT INTO collection_posts VALUES(1,100);
+            """)
+
+            @contextmanager
+            def database():
+                with db:
+                    yield db
+
+            request = {'query_aliases': {'Character_(series)': '18'}}
+            confirmed = {**request, 'reset_alias_crawl_positions': True}
+            with patch.object(app, 'database', database), patch.object(app, 'get_source', return_value=profile):
+                client = app.app.test_client()
+                result = client.post('/api/sources/2', json=confirmed)
+                self.assertEqual(result.status_code, 400)
+                self.assertIn('running', result.json['error'])
+
+                with db:
+                    db.execute("UPDATE jobs SET status='stopped' WHERE status='running'")
+                result = client.post('/api/sources/2', json=request)
+                self.assertEqual(result.status_code, 400)
+                self.assertIn('Reset crawl positions', result.json['error'])
+                self.assertEqual(db.execute("SELECT page_offset FROM collection_sources WHERE id=1").fetchone(), (3,))
+                db.save_source.assert_not_called()
+
+                result = client.post('/api/sources/2', json=confirmed)
+                self.assertEqual(result.status_code, 200, result.get_data(as_text=True))
+                self.assertEqual(result.json['reset_alias_crawl_positions'], 1)
+                saved = db.save_source.call_args.args[1]
+                self.assertEqual(saved['mapping'], {'id': 'post.id', 'eshuushuu-tag:character (series)': '18'})
+                self.assertEqual(db.execute("SELECT cursor,page_offset,page_signature,complete FROM collection_sources ORDER BY id").fetchall(),
+                                 [(None,0,'',0), ('20',4,'other',1), ('30',5,'other site',1)])
+                self.assertEqual(db.execute("SELECT * FROM crawl_refresh_checkpoints").fetchall(), [(2,)])
+                self.assertEqual(db.execute("SELECT * FROM collection_posts").fetchall(), [(1,100)])
+                self.assertEqual(db.execute("SELECT * FROM jobs ORDER BY search_id,kind").fetchall(),
+                                 [(1,'crawl','cleared'), (1,'download','error'), (2,'crawl','error')])
 
     def test_eshuushuu_checks_new_searches_and_does_not_block_other_sites(self):
         work = self.enterContext(TemporaryDirectory())
