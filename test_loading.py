@@ -189,7 +189,8 @@ class LibraryTests(unittest.TestCase):
         module=route_module('state_api'); app=Registrar();db=Mock()
         db.execute.side_effect=[
             [dict(id=1,name='Fixture',enabled=1,deleted_at=None)],
-            [dict(id=7,source_id=1,collection_id=3,tags='test',rating='',count=11,downloaded=7,available=11,complete=0)],
+            [dict(id=7,source_id=1,collection_id=3,tags='test',rating='',count=11,downloaded=7,
+                  available=11,complete=1,refresh_pending=1)],
             [],[],[dict(query_key='test',folder_name='shared')],
             [dict(id=3,tags='test',rating='',folder_name='test')],
         ]
@@ -205,6 +206,11 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(result['collections'][0]['count'],11)
         self.assertEqual(result['collections'][0]['downloaded'],7)
         self.assertEqual(result['collections'][0]['folder_name'],'shared')
+        self.assertEqual(result['searches'][0]['complete'],0)
+        self.assertEqual(result['searches'][0]['older_complete'],1)
+        self.assertEqual(result['collections'][0]['exhausted'],0)
+        self.assertFalse(result['collections'][0]['complete'])
+        self.assertTrue(result['collections'][0]['older_complete'])
         db.source_configs.assert_not_called();source_client.assert_not_called();root.is_dir.assert_not_called()
         self.assertNotIn('jobs',result)
 
@@ -236,6 +242,7 @@ class CollectionDownloadStatusTests(unittest.TestCase):
         db.executescript("""
           CREATE TABLE searches(id,complete,deleted_at);
           CREATE TABLE search_counts(search_id,total,downloaded);
+          CREATE TABLE crawl_refresh_checkpoints(search_id PRIMARY KEY);
           INSERT INTO searches VALUES (7,1,NULL),(8,0,NULL),(9,1,'deleted'),(99,1,NULL);
           INSERT INTO search_counts VALUES (7,2,1),(8,1,0),(9,1,1),(99,1,1);
         """)
@@ -254,6 +261,9 @@ class CollectionDownloadStatusTests(unittest.TestCase):
           UPDATE searches SET complete=1 WHERE id=8;
         """)
         self.assertEqual(check(gid=1), dict(total=3, downloaded=3, exhausted=True))
+        db.execute('INSERT INTO crawl_refresh_checkpoints VALUES (7)')
+        self.assertEqual(check(gid=1), dict(total=3, downloaded=3, exhausted=False))
+        db.execute('DELETE FROM crawl_refresh_checkpoints WHERE search_id=7')
         db.execute('DELETE FROM search_counts WHERE search_id IN (7,8)')
         self.assertEqual(check(gid=1), dict(total=0, downloaded=0, exhausted=True))
 

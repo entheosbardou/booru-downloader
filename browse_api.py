@@ -282,8 +282,10 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
             ids = [search['id'] for search in scoped_searches(db, gid=gid)]
             slots = ','.join('?' for _ in ids)
             row = db.execute(f"""SELECT COALESCE(SUM(c.total),0) AS total,
-                COALESCE(SUM(c.downloaded),0) AS downloaded, MIN(s.complete) AS exhausted
+                COALESCE(SUM(c.downloaded),0) AS downloaded,
+                MIN(s.complete AND r.search_id IS NULL) AS exhausted
                 FROM searches s LEFT JOIN search_counts c ON c.search_id=s.id
+                LEFT JOIN crawl_refresh_checkpoints r ON r.search_id=s.id
                 WHERE s.id IN ({slots}) AND s.deleted_at IS NULL""", ids).fetchone()
         return dict(total=int(row['total']), downloaded=int(row['downloaded']), exhausted=bool(row['exhausted']))
 
