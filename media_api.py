@@ -6,12 +6,12 @@ from urllib.parse import urljoin, urlparse
 from urllib.request import ProxyHandler, Request, build_opener
 from flask import Response, abort, jsonify, request
 from adapters import NoRedirects, Redirects
-from rate_limits import governor
+from rate_limits import DerpibooruLimits, governor
 from relational import post_value
 
 
 def _post_page_status(url, client, headers, interval):
-    opener = build_opener(ProxyHandler({}), NoRedirects())
+    opener = build_opener(ProxyHandler({}), NoRedirects(), DerpibooruLimits())
 
     def summarize(response):
         status = response.getcode()
@@ -140,7 +140,7 @@ def register_media_routes(app, *, database, get_source, read_setting, refresh_ex
         req = Request(url,headers=client.preview_headers(url))
         governor.before(client.url,url,api=False,interval=media_interval)
         try:
-            with build_opener(Redirects(client.valid_file_url)).open(req,timeout=12) as response:
+            with build_opener(Redirects(client.valid_file_url), DerpibooruLimits()).open(req,timeout=12) as response:
                 governor.observe(client.url,url,response.headers,api=False)
                 kind = response.headers.get('Content-Type','').split(';')[0].lower()
                 untyped_rule34hentai = (not kind and client.web_post_site == 'rule34hentai.net'

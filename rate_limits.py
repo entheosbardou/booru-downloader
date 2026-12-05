@@ -1,7 +1,9 @@
 """Shared per-origin/endpoint pacing and server-directed cooldowns (one app process)."""
 import threading,time,math,re
+from collections import deque
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
+from urllib.request import BaseHandler
 from rate_groups import group
 
 class Deferred(Exception):
@@ -29,6 +31,31 @@ def reset_at(value,now,relative=False):
 class Governor:
     def __init__(self,clock=time.time,sleep=time.sleep):
         self.clock=clock;self.sleep=sleep;self.guard=threading.Lock();self.states={}
+        self.derpibooru_until = 0
+        self.derpibooru_normal = deque()
+        self.derpibooru_search = deque()
+
+    def before_derpibooru(self, path):
+        if path.startswith('/api/v1/json/search'):
+            requests, limit, window = self.derpibooru_search, 20, 10
+        else:
+            requests, limit, window = self.derpibooru_normal, 30, 5
+        with self.guard:
+            now = self.clock()
+            if self.derpibooru_until > now:
+                raise Deferred(self.derpibooru_until)
+            while requests and requests[0] <= now - window:
+                requests.popleft()
+            if len(requests) >= limit:
+                raise Deferred(requests[0] + window)
+            requests.append(now)
+
+    def defer_derpibooru(self, delay, retry_after):
+        with self.guard:
+            now = self.clock()
+            self.derpibooru_until = max(self.derpibooru_until, now + max(delay, seconds(retry_after, now)))
+            raise Deferred(self.derpibooru_until)
+
     def key(self,site,url,api):
         host=urlparse(url).hostname or ''
         if not api:return ('media',host)
@@ -92,3 +119,44 @@ class Governor:
         return until
 
 governor=Governor()
+
+
+class DerpibooruLimits(BaseHandler):
+    """Apply Derpibooru's limits to each request, including redirect hops."""
+
+    @staticmethod
+    def host_matches(url):
+        host = (urlparse(url).hostname or '').rstrip('.')
+        return host in ('derpibooru.org', 'derpicdn.net') or host.endswith(('.derpibooru.org', '.derpicdn.net'))
+
+    def http_request(self, request):
+        if self.host_matches(request.full_url):
+            governor.before_derpibooru(urlparse(request.full_url).path)
+        return request
+
+    def http_response(self, request, response):
+        if response.status not in (500, 501) or not self.host_matches(request.full_url):
+            return response
+        if response.status == 501:
+            if response.headers.get_content_type() != 'text/html':
+                return response
+            delay = 5
+        else:
+            length = response.headers.get('Content-Length', '').strip()
+            if request.get_method() == 'HEAD':
+                # HEAD omits the body. A positive length identifies a regular error.
+                if length.isdigit() and int(length) > 0:
+                    return response
+            elif length != '0' or response.chunked:
+                try:
+                    if response.peek(1):
+                        return response
+                except OSError:
+                    response.close()
+                    raise
+            delay = 900
+        with response:
+            governor.defer_derpibooru(delay, response.headers.get('Retry-After'))
+
+    https_request = http_request
+    https_response = http_response

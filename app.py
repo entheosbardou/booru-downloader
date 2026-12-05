@@ -25,7 +25,7 @@ from source import (DEFAULT_SOURCE_URL, SOURCE_URL, SOURCE_NAME, SOURCE_API, FIL
                     POST_PATH, RATING_LABELS, SAFE_RATING, USER_AGENT, post_url, rating_directory)
 from adapters import (BooruSource, PRESETS, ADAPTERS, safe_subdir, media_extension, site_post_rating,
                       Redirects, XbooruOriginalRedirects, XbooruHotlinkRedirect, ESHUUSHUU_ALIAS_PREFIX)
-from rate_limits import governor, Deferred
+from rate_limits import Deferred, DerpibooruLimits, governor
 from rate_groups import group_sources, group
 import tag_index
 import purge_search
@@ -1356,7 +1356,7 @@ def original_extension_from_headers(job, client, url, delay):
     request = Request(url, headers=client.download_headers(url), method='HEAD')
     governor.before(client.url, url, api=False, interval=delay)
     try:
-        with build_opener(Redirects(client.valid_file_url)).open(request, timeout=25) as response:
+        with build_opener(Redirects(client.valid_file_url), DerpibooruLimits()).open(request, timeout=25) as response:
             governor.observe(client.url, url, response.headers, api=False)
             extension = media_extension(Path(response.headers.get_filename() or '').suffix)
             if extension in DOWNLOAD_EXTENSIONS:
@@ -1531,7 +1531,7 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
                 governor.before(client.url,url,api=False,interval=delay)
                 redirects = (XbooruOriginalRedirects(client.valid_file_url, url) if xbooru
                              else Redirects(client.valid_file_url))
-                with build_opener(redirects).open(req, timeout=45) as response, partial.open('xb') as out:
+                with build_opener(redirects, DerpibooruLimits()).open(req, timeout=45) as response, partial.open('xb') as out:
                     governor.observe(client.url,url,response.headers,api=False)
                     kind = response.headers.get('Content-Type', '').lower()
                     verified_untyped = (not kind and verify and expected and client.web_post_site == 'rule34hentai.net'

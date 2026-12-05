@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlparse, urlunparse, quote, quote_plus, parse_qsl
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
-from rate_limits import governor
+from rate_limits import DerpibooruLimits, governor
 
 SANKAKU_API = 'https://sankakuapi.com'
 SANKAKU_ACCEPT = 'application/vnd.sankaku.api+json;v=2'
@@ -998,7 +998,7 @@ class BooruSource:
         return self._read(req, delay, before_request, retries, timeout, detail_parser)
 
     def _read(self, req, delay, before_request, retries, timeout, parser=None, *, parse_not_found=False):
-        opener = build_opener(Redirects(self.valid_api_url))
+        opener = build_opener(Redirects(self.valid_api_url), DerpibooruLimits())
         refresh = self.refresh_sankaku if self.can_refresh_sankaku else None
         if refresh and self.sankaku_token_expired(self.sankaku_token):
             self.api_key = refresh(self.sankaku_token, timeout)
