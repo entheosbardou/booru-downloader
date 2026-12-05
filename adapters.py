@@ -17,6 +17,11 @@ from rate_limits import governor
 
 SANKAKU_API = 'https://sankakuapi.com'
 SANKAKU_ACCEPT = 'application/vnd.sankaku.api+json;v=2'
+ESHUUSHUU_ALIAS_PREFIX = 'eshuushuu-tag:'
+
+
+def eshuushuu_alias_key(query):
+    return ','.join(' '.join(term.replace('_', ' ').split()).casefold() for term in query.split(','))
 
 ADAPTERS = {
     'moebooru': 'Moebooru', 'danbooru': 'Danbooru', 'gelbooru': 'Gelbooru / DAPI',
@@ -252,6 +257,26 @@ class BooruSource:
         self.extra_params = config.get('extra_params') or {}
         if not isinstance(self.mapping, dict) or not isinstance(self.extra_params, dict):
             raise ValueError('Field mappings and extra parameters must be JSON objects.')
+        saved_aliases = {key.removeprefix(ESHUUSHUU_ALIAS_PREFIX): value for key, value in self.mapping.items()
+                         if key.startswith(ESHUUSHUU_ALIAS_PREFIX)}
+        self.mapping = {key: value for key, value in self.mapping.items() if not key.startswith(ESHUUSHUU_ALIAS_PREFIX)}
+        aliases = config.get('query_aliases', saved_aliases)
+        if not isinstance(aliases, dict):
+            raise ValueError('E-Shuushuu query aliases must be a JSON object.')
+        self.query_aliases = {}
+        if self.api == 'eshuushuu':
+            for query, target in aliases.items():
+                alias = eshuushuu_alias_key(query)
+                ids = [tag.strip() for tag in str(target).split(',')]
+                if (len(alias) + len(ESHUUSHUU_ALIAS_PREFIX) > 100
+                        or any(not term or term == '*' for term in alias.split(','))
+                        or all(re.fullmatch(r'[0-9]+', term) for term in alias.split(','))):
+                    raise ValueError('Enter an E-Shuushuu alias with a named query of up to 86 characters.')
+                if any(not re.fullmatch(r'[1-9][0-9]{0,18}', tag) for tag in ids):
+                    raise ValueError('Each E-Shuushuu query alias must point to one or more positive tag IDs.')
+                if alias in self.query_aliases:
+                    raise ValueError('E-Shuushuu query aliases must have distinct names.')
+                self.query_aliases[alias] = ','.join(dict.fromkeys(ids))
         self.response_path = str(config.get('response_path') or '')
         self.auth_mode = str(config.get('auth_mode') or 'auto')
         if self.auth_mode not in ('auto', 'none', 'basic', 'bearer', 'token', 'query', 'header'):
@@ -319,6 +344,7 @@ class BooruSource:
                     min_delay=getattr(self,'selected_min_delay',self.min_delay), effective_min_delay=self.min_delay,
                     download_interval=self.download_interval,
                     mapping=self.mapping, extra_params=self.extra_params, response_path=self.response_path,
+                    query_aliases=self.query_aliases,
                     auth_mode=self.auth_mode, api_key_name=self.api_key_name,
                     query_param=self.config.get('query_param', 'q'), page_param=self.config.get('page_param', 'page'),
                     limit_param=self.config.get('limit_param', 'limit'), page_base=number(self.config.get('page_base'), 1),
@@ -780,6 +806,33 @@ class BooruSource:
                 break
         return post
 
+    def eshuushuu_query(self, tags):
+        return self.query_aliases.get(eshuushuu_alias_key(tags), tags)
+
+    def resolve_eshuushuu_tags(self, tags, delay=2, before_request=None, retries=5, timeout=45):
+        ids = []
+        for name in self.eshuushuu_query(str(tags)).split(','):
+            name = name.strip()
+            if not name or name == '*':
+                continue
+            if re.fullmatch(r'[0-9]+', name):
+                ids.append(name)
+                continue
+            title = ' '.join(name.replace('_', ' ').split())
+            lookup = Request(self.api_url + '/api/v1/tags?' + urlencode({'search':title, 'per_page':100}), headers={'User-Agent':self.user_agent})
+            response = self._read(lookup, delay, before_request, retries, timeout, json.loads)
+            candidates = response.get('tags') if isinstance(response, dict) else response
+            if not isinstance(candidates, list) or any(not isinstance(tag, dict) for tag in candidates):
+                raise ValueError('E-Shuushuu returned an unexpected tag list.')
+            matches = {str(tag.get('aliased_tag_id') or tag.get('tag_id')) for tag in candidates
+                       if ' '.join(str(tag.get('title', '')).replace('_', ' ').split()).casefold() == title.casefold()}
+            if len(matches) > 1:
+                raise ValueError(f'{self.name} has multiple tags named "{name}". Use the intended tag ID.')
+            if not matches:
+                raise ValueError(f'No exact tag match for "{name}" on {self.name}. Use a site tag name or tag ID.')
+            ids.extend(matches)
+        return ','.join(dict.fromkeys(ids))
+
     def fetch(self, tags, cursor=None, offset=0, limit=100, delay=2, before_request=None, retries=5, timeout=45, rating=''):
         use_site_default = self.uses_site_default_for_ratings
         if rating and (use_site_default or ',' in rating):
@@ -801,28 +854,7 @@ class BooruSource:
         if self.api == 'eshuushuu':
             if rating not in ('', 'sfw'):
                 return []
-            ids = []
-            for name in str(tags).split(','):
-                name = name.strip()
-                if not name or name == '*':
-                    continue
-                if re.fullmatch(r'[0-9]+', name):
-                    ids.append(name)
-                    continue
-                title = ' '.join(name.replace('_', ' ').split())
-                lookup = Request(self.api_url + '/api/v1/tags?' + urlencode({'search':title, 'per_page':100}), headers={'User-Agent':self.user_agent})
-                response = self._read(lookup, delay, before_request, retries, timeout, json.loads)
-                candidates = response.get('tags') if isinstance(response, dict) else response
-                if not isinstance(candidates, list) or any(not isinstance(tag, dict) for tag in candidates):
-                    raise ValueError('E-Shuushuu returned an unexpected tag list.')
-                matches = {str(tag.get('aliased_tag_id') or tag.get('tag_id')) for tag in candidates
-                           if ' '.join(str(tag.get('title', '')).replace('_', ' ').split()).casefold() == title.casefold()}
-                if len(matches) > 1:
-                    raise ValueError(f'{self.name} has multiple tags named "{name}". Use the intended tag ID.')
-                if not matches:
-                    raise ValueError(f'No exact tag match for "{name}" on {self.name}. Use a site tag name or tag ID.')
-                ids.extend(matches)
-            tags = ','.join(dict.fromkeys(ids))
+            tags = self.resolve_eshuushuu_tags(tags, delay, before_request, retries, timeout)
         req = self.request(tags, cursor=cursor, offset=offset, limit=limit, rating=rating)
         try:
             records = self._read(req, delay, before_request, retries, timeout)

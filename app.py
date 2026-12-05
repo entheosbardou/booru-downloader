@@ -24,7 +24,7 @@ from crawler import FIELDS
 from source import (DEFAULT_SOURCE_URL, SOURCE_URL, SOURCE_NAME, SOURCE_API, FILE_HOSTS, valid_file_url,
                     POST_PATH, RATING_LABELS, SAFE_RATING, USER_AGENT, post_url, rating_directory)
 from adapters import (BooruSource, PRESETS, ADAPTERS, safe_subdir, media_extension, site_post_rating,
-                      Redirects, XbooruOriginalRedirects, XbooruHotlinkRedirect)
+                      Redirects, XbooruOriginalRedirects, XbooruHotlinkRedirect, ESHUUSHUU_ALIAS_PREFIX)
 from rate_limits import governor, Deferred
 from rate_groups import group_sources, group
 import tag_index
@@ -278,7 +278,7 @@ def save_source(source_id=None):
         raise ValueError('Expected a site configuration object.')
     allowed = ('name', 'url', 'api', 'api_url', 'api_path', 'post_path', 'file_hosts', 'download_subdir',
                'user_agent', 'min_delay', 'download_interval', 'requires_credentials', 'enabled',
-               'mapping', 'extra_params', 'response_path', 'auth_mode', 'api_key_name',
+               'mapping', 'query_aliases', 'extra_params', 'response_path', 'auth_mode', 'api_key_name',
                'query_param', 'page_param', 'limit_param', 'page_base')
     with file_lock(f'sankaku-session-{source_id}'), database() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -287,6 +287,8 @@ def save_source(source_id=None):
         old = get_source(db, source_id) if source_id else None
         config = dict(old.config) if old else {}
         config.update({key: body[key] for key in allowed if key in body})
+        if old:
+            config.setdefault('query_aliases', old.query_aliases)
         if not source_id and 'download_subdir' not in body:
             config['download_subdir'] = urlparse(str(config.get('url', ''))).hostname or 'site'
         if body.get('clear_credentials'):
@@ -296,6 +298,14 @@ def save_source(source_id=None):
             if body.get(key):
                 config[key] = str(body[key])
         client = BooruSource(config)
+        if old and old.api == client.api == 'eshuushuu' and old.query_aliases != client.query_aliases:
+            saved_queries = db.raw_execute('''SELECT DISTINCT s.tags FROM collection_sources s
+                WHERE s.source_id=%s AND (s.complete=1 OR s.page_offset>0 OR s.cursor IS NOT NULL
+                  OR EXISTS (SELECT 1 FROM crawl_refresh_checkpoints r WHERE r.search_id=s.id)
+                  OR EXISTS (SELECT 1 FROM jobs j WHERE j.search_id=s.id AND j.kind='crawl'
+                        AND j.status IN ('queued','running')))''', (source_id,)).fetchall()
+            if any(old.eshuushuu_query(tags) != client.eshuushuu_query(tags) for tags, in saved_queries):
+                raise ValueError('A changed alias affects a search with saved progress or an active crawl.')
         if old and old.api_url != client.api_url:
             if not body.get('api_key'):
                 config.pop('api_key', None)
@@ -306,7 +316,9 @@ def save_source(source_id=None):
             if duplicate:
                 raise ValueError('That website and API software already have a saved site. Select it under Edit saved site.')
         config.update(name=client.name, url=client.url, api=client.api, api_url=client.api_url,
-                      file_hosts=client.file_hosts, download_subdir=client.subdir)
+                      file_hosts=client.file_hosts, download_subdir=client.subdir,
+                      mapping={**client.mapping, **{ESHUUSHUU_ALIAS_PREFIX + key: value
+                                                    for key, value in client.query_aliases.items()}})
         config.pop('last_test', None)
         source_id = db.save_source(source_id, config)
         if old and (old.url != client.url or old.api != client.api or old.api_url != client.api_url):
@@ -457,11 +469,41 @@ def new_search():
             if rating not in ('', 'sfw', 'sketchy', 'nsfw'):
                 raise ValueError('Choose a valid rating group.')
         clients,unavailable=prepare_sites(db,source_ids,get_source,tags=tags,rating=rating)
+        tag_checks = [
+            cid for cid in source_ids if cid not in unavailable and clients[cid].api == 'eshuushuu'
+            and not db.raw_execute('''SELECT 1 FROM collection_sources s
+                JOIN collections c ON c.id=s.collection_id
+                WHERE c.active_query=%s AND c.rating=%s AND s.source_id=%s
+                  AND s.deleted_at IS NULL''', (query_key(tags), rating, cid)).fetchone()
+        ]
+
+    # Resolve site tags before taking the dispatcher lock or creating search rows.
+    deadline = time.monotonic() + 20
+
+    def check_tag_lookup_deadline():
+        if time.monotonic() >= deadline:
+            raise ValueError('Tag validation took too long. Try adding this site again.')
+
+    for cid in tag_checks:
+        try:
+            clients[cid].resolve_eshuushuu_tags(tags, before_request=check_tag_lookup_deadline,
+                                               retries=1, timeout=8)
+        except (ValueError, OSError) as exc:
+            unavailable[cid] = str(exc) if isinstance(exc, ValueError) else 'Could not check site tags.'
+        except Deferred:
+            unavailable[cid] = 'Site rate limit delayed tag validation. Try adding this site again.'
+
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if tag_checks:
+            ready_ids = [sid for sid in source_ids if sid not in unavailable]
+            current_clients, newly_unavailable = prepare_sites(db, ready_ids, get_source, tags=tags, rating=rating)
+            clients.update(current_clients)
+            unavailable.update(newly_unavailable)
         skipped=[dict(source_id=sid,site=clients[sid].name,reason=reason) for sid,reason in unavailable.items()]
         source_ids=[sid for sid in source_ids if sid not in unavailable]
         if not source_ids:
             raise ValueError('No selected sites are ready: '+ '; '.join(item['site']+': '+item['reason'] for item in skipped))
-        db.execute('BEGIN IMMEDIATE')
         gid = create_collection(db, tags, rating, time.time())
         searches, jobs = [], []
         parent = db.execute('SELECT * FROM collections WHERE id=?',(gid,)).fetchone()

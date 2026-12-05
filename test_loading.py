@@ -233,6 +233,93 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(result['sources'][1]['enabled'])
 
 
+class SearchTagValidationTests(unittest.TestCase):
+    def test_eshuushuu_query_alias_targets_are_used_as_native_ids(self):
+        source = BooruSource(dict(
+            api='eshuushuu', url='https://example.test',
+            mapping={'eshuushuu-tag:character (series)': '18,22', 'id': 'post.id'},
+        ))
+        self.assertEqual(source.public()['mapping'], {'id': 'post.id'})
+        self.assertEqual(source.public()['query_aliases'], {'character (series)': '18,22'})
+        with patch.object(source, '_read', return_value=[]) as read:
+            source.fetch('Character_(series)', rating='sfw')
+        read.assert_called_once()
+        self.assertIn('tags=18%2C22', read.call_args.args[0].full_url)
+        with self.assertRaisesRegex(ValueError, 'positive tag IDs'):
+            BooruSource(dict(api='eshuushuu', url='https://example.test', query_aliases={'character': '*'}))
+
+    def test_eshuushuu_site_alias_save_preserves_existing_crawl_progress(self):
+        work = self.enterContext(TemporaryDirectory())
+        with patch.dict(os.environ, {'DISABLE_WORKER': '1', 'DATA_DIR': work}), patch('mysql_store.startup'):
+            import app
+
+        profile = BooruSource(dict(id=2, api='eshuushuu', url='https://example.test',
+                                  mapping={'id': 'post.id'}))
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = (None,)
+        db.save_source.return_value = 2
+        request = {'query_aliases': {'Character_(series)': '18,22'}}
+        with patch.object(app, 'database', lambda: nullcontext(db)), patch.object(app, 'get_source', return_value=profile):
+            db.raw_execute.return_value.fetchall.return_value = []
+            result = app.app.test_client().post('/api/sources/2', json=request)
+            self.assertEqual(result.status_code, 200, result.get_data(as_text=True))
+            saved = db.save_source.call_args.args[1]
+            self.assertEqual(saved['mapping'], {'id': 'post.id', 'eshuushuu-tag:character (series)': '18,22'})
+
+            db.save_source.reset_mock()
+            db.raw_execute.return_value.fetchall.return_value = [('character_(series)',)]
+            result = app.app.test_client().post('/api/sources/2', json=request)
+            self.assertEqual(result.status_code, 400)
+            self.assertIn('saved progress', result.json['error'])
+            db.save_source.assert_not_called()
+
+    def test_eshuushuu_checks_new_searches_and_does_not_block_other_sites(self):
+        work = self.enterContext(TemporaryDirectory())
+        with patch.dict(os.environ, {'DISABLE_WORKER': '1', 'DATA_DIR': work}), patch('mysql_store.startup'):
+            import app
+
+        class Connection(sqlite3.Connection):
+            def raw_execute(self, sql, params):
+                return self.execute(sql.replace('%s', '?'), params)
+
+        for existing, resolved, expected in (
+            (False, False, [1]),
+            (False, True, [1, 2]),
+            (True, False, [1, 2]),
+        ):
+            with self.subTest(existing=existing, resolved=resolved), closing(
+                sqlite3.connect(':memory:', factory=Connection)
+            ) as db:
+                db.row_factory = sqlite3.Row
+                db.executescript("""
+                    CREATE TABLE collections(id, active_query, rating, tags);
+                    CREATE TABLE searches(id INTEGER PRIMARY KEY, collection_id,
+                        source_id, tags, rating, created, deleted_at);
+                    CREATE VIEW collection_sources AS SELECT * FROM searches;
+                    INSERT INTO collections VALUES (1, 'test', '', 'test');
+                """)
+                if existing:
+                    db.execute("INSERT INTO searches(collection_id,source_id) VALUES (1,2)")
+                    db.commit()
+                site = BooruSource({'id': 2, 'name': 'E-Shuushuu', 'api': 'eshuushuu', 'url': 'https://example.test'})
+                sites = {1: BooruSource({'id': 1, 'api': 'json', 'url': 'https://example.test'}), 2: site}
+                response_tags = [{'title': 'test', 'tag_id': 14, 'aliased_tag_id': 42}] if resolved else []
+                with patch.object(app, 'database', lambda: nullcontext(db)), \
+                     patch.object(app, 'get_source', side_effect=lambda db, sid: sites[sid]), \
+                     patch.object(app, 'create_collection', return_value=1), \
+                     patch.object(app, 'add_job', return_value=10), \
+                     patch.object(site, '_read', return_value={'tags': response_tags}) as lookup:
+                    result = app.app.test_client().post('/api/searches', json={'tags': 'test', 'source_ids': [1, 2]})
+                self.assertEqual(result.status_code, 200, result.get_data(as_text=True))
+                self.assertEqual([row[0] for row in db.execute('SELECT source_id FROM searches ORDER BY source_id')], expected)
+                self.assertEqual(lookup.call_count, 0 if existing else 1)
+                if not existing and not resolved:
+                    self.assertIn('No exact tag match', result.json['skipped'][0]['reason'])
+                    self.assertEqual(len(result.json['jobs']), 1)
+                else:
+                    self.assertEqual(result.json['skipped'], [])
+
+
 class CrawlResumeTests(unittest.TestCase):
     def test_saved_resume_prefers_pending_refresh_and_skips_exhausted_or_busy_searches(self):
         work = self.enterContext(TemporaryDirectory())

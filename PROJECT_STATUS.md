@@ -1,5 +1,10 @@
 # Project status
 
+## E-Shuushuu query aliases (December 5, 2026)
+
+- The E-Shuushuu site editor accepts aliases from saved queries to one or more native tag IDs. The adapter uses them for crawl requests while the shared collection query remains intact. New E-Shuushuu searches validate unresolved tag names before queueing. Alias edits that would change a search with saved progress or an active crawl are rejected. The settings use existing relational mapping rows and require no schema change.
+- Candidate `booru-downloader:eshuushuu-query-aliases` on `linux-docker` has image ID `sha256:3724b02d78119fd512fa748f07bf117f24e7aa84c51777e799d253463876c31e`. Python compilation, JavaScript syntax and behavior checks, Compose validation, a clean Docker build, and 56 isolated Python tests passed. Five verified aliases each returned an SFW search result from the live E-Shuushuu API. The candidate is local and the operator deploys through GHCR. No production profiles or crawl jobs were changed.
+
 ## Newer-post crawl checks (December 5, 2026)
 
 - The next build makes **Resume from saved progress** and **Continue older** pick up a pending newer-post check first. With no newer checkpoint they use the older crawl position. Both checkpoints remain independent, and searches with neither kind of work are skipped. The single-search, collection, and bulk routes passed fixture tests alongside JavaScript checks, Compose validation, Python compilation, and 53 Python tests. Candidate `booru-downloader:resume-newer-post-check` on `linux-docker` has image ID `sha256:95c264025594c04af5c0bcae9e833124865f94a5ee585860420869d9cc174a4f`. Production deployment is pending. No MySQL migration is required.
