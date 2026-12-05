@@ -169,7 +169,7 @@ $('settings-toggle').onclick=()=>{$('default-path').value=state.settings.default
 $('close-settings').onclick=()=>$('settings').classList.add('hidden');
 $('settings-form').onsubmit=async event=>{event.preventDefault();const result=await action(()=>api('/settings',{default_path:$('default-path').value,delay:Number($('delay').value)>0?60/Number($('delay').value):0}),'Settings saved.');if(result)$('settings').classList.add('hidden')};
 $('resume').onclick=()=>action(()=>api(`${activePath()}/resume`,{batches:Number($('batches').value)}),r=>`${r.queued} site searches queued; ${r.skipped.length} exhausted, disabled or already running sites skipped.`);
-$('refresh').onclick=()=>action(()=>api(`${activePath()}/resume`,{batches:Number($('batches').value),restart:true}),r=>`${r.queued} sites refreshing from newest. Existing results retained.`);
+$('refresh').onclick=()=>action(()=>api(`${activePath()}/resume`,{batches:Number($('batches').value),restart:true}),r=>`Queued newer-post checks for ${r.queued} sites.`);
 $('download-selected').onclick=()=>queueDownloads(downloadableSelection());
 $('remove-selected').onclick=removeSelectedPosts;
 $('download-all').onclick=()=>queueDownloads();

@@ -176,5 +176,10 @@ def startup():
                   AND COLUMN_NAME IN ('remote_pixel_hash','remote_pixel_hash_algorithm')""").fetchone()[0]
             if pixel_hash_columns != 2:
                 raise RuntimeError('Apply remote_pixel_hash_migration.sql before starting this version.')
+            refresh_tables = db.raw_execute("""SELECT COUNT(*) FROM information_schema.TABLES
+                WHERE TABLE_SCHEMA=DATABASE()
+                  AND TABLE_NAME IN ('crawl_refresh_checkpoints','crawl_refresh_jobs')""").fetchone()[0]
+            if refresh_tables != 2:
+                raise RuntimeError('Apply crawl_refresh_migration.sql before starting this version.')
             db.execute("UPDATE jobs SET status=CASE WHEN cancel=1 THEN 'stopped' ELSE 'queued' END,message='Recovered after restart' WHERE status='running'")
     finally:db.close()

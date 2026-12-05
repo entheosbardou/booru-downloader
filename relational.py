@@ -258,7 +258,10 @@ class Relational:
     def create_job(self,kind,search_id,payload,total):
         post_id=payload.get('id') if kind=='download' else None
         job=self.raw_execute('INSERT INTO jobs(kind,search_id,total,created,message,download_post_id) VALUES(%s,%s,%s,UTC_TIMESTAMP(6),%s,%s)',(kind,search_id,total,'',post_id)).lastrowid
-        if kind=='crawl':self.raw_execute('INSERT INTO crawl_jobs VALUES(%s,%s)',(job,payload['batches']))
+        if kind=='crawl':
+            self.raw_execute('INSERT INTO crawl_jobs VALUES(%s,%s)',(job,payload['batches']))
+            if payload.get('refresh'):
+                self.raw_execute('INSERT INTO crawl_refresh_jobs(job_id) VALUES(%s)',(job,))
         else:
             media=self.raw_execute("SELECT id FROM post_media WHERE post_id=%s AND media_role='original' AND position=0",(post_id,)).fetchone()
             if not media:raise ValueError('Post has no original media record.')
@@ -267,9 +270,26 @@ class Relational:
         return job
 
     def job_payload(self,job):
-        if job['kind']=='crawl':return dict(batches=self.raw_execute('SELECT batches FROM crawl_jobs WHERE job_id=%s',(job['id'],)).fetchone()[0])
+        if job['kind']=='crawl':
+            batches, refresh_complete = self.raw_execute('''
+                SELECT c.batches,r.complete FROM crawl_jobs c
+                LEFT JOIN crawl_refresh_jobs r ON r.job_id=c.job_id WHERE c.job_id=%s
+            ''',(job['id'],)).fetchone()
+            return dict(batches=batches, refresh=refresh_complete is not None, refresh_complete=bool(refresh_complete))
         r=self.raw_execute('SELECT destination_folder,collection_name,source_subdir FROM download_jobs WHERE job_id=%s',(job['id'],)).fetchone()
         return dict(id=job['download_post_id'],folder=r[0],collection_name=r[1],source_subdir=r[2])
+
+    def handled_refresh_posts(self, search_id, source_id, remote_ids):
+        if not remote_ids:
+            return {}
+        placeholders = ','.join(['%s'] * len(remote_ids))
+        rows = self.raw_execute(f'''
+            SELECT p.remote_id, m.added_key FROM posts p
+            LEFT JOIN collection_posts m ON m.search_id=%s AND m.post_id=p.id
+            WHERE p.source_id=%s AND p.remote_id IN ({placeholders})
+              AND (m.post_id IS NOT NULL OR p.availability_status IN ('empty_redirect','skipped'))
+        ''', (search_id, source_id, *remote_ids)).fetchall()
+        return dict(rows)
 
     def update_job_payload(self,job_id,payload):
         self.raw_execute('UPDATE download_jobs SET destination_folder=%s,collection_name=%s,source_subdir=%s WHERE job_id=%s',(payload['folder'],payload.get('collection_name'),payload.get('source_subdir'),job_id))

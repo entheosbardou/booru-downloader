@@ -1,5 +1,18 @@
 # Project status
 
+## Newer-post crawl checks (December 5, 2026)
+
+- **Check for newer posts** in the bulk dialog and **Refresh from newest** on a collection use the same incremental crawl. They save new matches and stop at a page whose eligible results were already saved for that search (or intentionally skipped), or when the site runs out of pages. The job reports which condition it reached. If it uses its batch allowance first, queue another newest-post check to continue. **Continue older** uses the original checkpoint and exhaustion flag.
+- The candidate `booru-downloader:newer-post-check` was built on `linux-docker` (image ID `sha256:da1b1e249736f3b7631917b9cac454e5f2ff139f41710d23eb04eb9bc2cc7a1a`). Production migration and deployment are pending authorization.
+- Python compilation, JavaScript syntax, Compose validation, 52 isolated Python tests, and the JavaScript loading tests passed. Isolated MySQL 8.0.46 verified the fresh schema and upgrade, both queue routes, overlap in offset pagination, continuation after a batch limit, token exhaustion, and preservation of the older checkpoint.
+
+### Production migration plan
+
+- Back up the production Booru database and save the current Portainer stack manifest and image ID. Verify the database backup before applying the migration.
+- Apply [crawl_refresh_migration.sql](crawl_refresh_migration.sql). It creates two empty InnoDB tables. `crawl_refresh_checkpoints` stores `search_id` (BIGINT primary key), `cursor` (nullable TEXT), `page_offset` (BIGINT), `page_signature` (CHAR(64)), and `saved_through` (BIGINT). Its search ID references `collection_sources.id` with cascading deletion. `crawl_refresh_jobs` stores `job_id` (BIGINT primary key) and `complete` (TINYINT(1), default 0). Its job ID references `crawl_jobs.job_id` with cascading deletion. Other tables and rows require no changes or backfill.
+- Verify both tables, their primary and foreign keys, and their initial empty counts. Replace the old worker-bearing container through its existing Portainer stack. Check Docker health and `/api/health`, then verify one authorized newest-post check and compare its search's older checkpoint before and after.
+- For rollback, stop the candidate and clear or stop any pending refresh jobs before bringing back the previous image. The previous image can use the database with the two extra tables present. A schema rollback can drop those two tables after preserving their contents if needed. That discards the refresh-only checkpoints and job markers. Posts discovered during a refresh remain ordinary saved results.
+
 ## Queued collection download checks (December 4, 2026)
 
 - **Check downloads** queues the selected collection for background verification. The collection shows when its check is queued or running and displays the result when it finishes. Checks run one at a time, repeated clicks share the pending check, and the worker resumes interrupted checks from the app's persistent `/data` volume.

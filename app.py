@@ -495,20 +495,18 @@ def scoped_searches(db, sid=None, gid=None, include_deleted=False):
     return rows
 
 
-def queue_saved_crawls(db, searches, clients, batches, restart, unavailable):
+def queue_saved_crawls(db, searches, clients, batches, refresh, unavailable):
     # Call under the dispatcher lock so the pending check and enqueue are serialized.
     jobs, skipped = [], []
     for search in searches:
         sid, source_id = search['id'], search['source_id']
         reason = 'already running' if crawl_pending(db, sid) else unavailable.get(source_id)
-        if not reason and search['complete'] and not restart:
+        if not reason and search['complete'] and not refresh:
             reason = 'exhausted'
         if reason:
             skipped.append(dict(search_id=sid, site=clients[source_id].name, reason=reason))
             continue
-        if restart:
-            db.execute("UPDATE searches SET cursor=NULL,offset=0,page_signature='',complete=0 WHERE id=?", (sid,))
-        jobs.append(db.create_job('crawl', sid, {'batches': batches}, batches))
+        jobs.append(db.create_job('crawl', sid, {'batches': batches, 'refresh': refresh}, batches))
     return jobs, skipped
 
 
@@ -543,7 +541,7 @@ def crawl_saved_searches_by_site():
     batches = positive(batches, 1000)
     mode = body.get('mode', 'resume')
     if mode not in ('resume', 'refresh'):
-        raise ValueError('Choose Resume or Start from newest.')
+        raise ValueError('Choose Resume from saved progress or Check for newer posts.')
     placeholders = ','.join('?' for _ in source_ids)
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -1099,12 +1097,38 @@ def check_stop(jid):
         raise Stopped()
 
 
-def save_crawl_batch(job, client, posts, batch, next_cursor, signature, complete):
+def save_crawl_batch(job, client, posts, batch, next_cursor, offset, signature, complete, saved_through=None):
     for attempt in range(3):
         try:
             with database() as db:
+                search_id = job['search_id']
+                finished = complete
+                message = f'{client.name}: batch {batch+1}, {len(posts)} posts saved'
+                if saved_through is not None:
+                    handled = db.handled_refresh_posts(search_id, client.id, [str(post['id']) for post in posts])
+                    reached_saved = bool(posts) and len(handled) == len(posts) and all(
+                        added_key is None or added_key <= saved_through for added_key in handled.values())
+                    posts_to_save = [post for post in posts if str(post['id']) not in handled]
+                    if reached_saved or complete:
+                        db.execute('DELETE FROM crawl_refresh_checkpoints WHERE search_id=?', (search_id,))
+                        db.execute('UPDATE crawl_refresh_jobs SET complete=1 WHERE job_id=?', (job['id'],))
+                    else:
+                        db.execute('''INSERT INTO crawl_refresh_checkpoints(search_id,cursor,page_offset,page_signature,saved_through)
+                            VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE cursor=VALUES(cursor),
+                            page_offset=VALUES(page_offset),page_signature=VALUES(page_signature)''',
+                            (search_id, next_cursor, offset + 1, signature, saved_through))
+                    message = f'{client.name}: batch {batch+1}, {len(posts_to_save)} new results'
+                    if reached_saved:
+                        message += '; reached saved results'
+                    elif complete:
+                        message += '; reached the end of site results'
+                    elif batch + 1 == job['total']:
+                        message += '; run the newest check again to continue'
+                    finished = reached_saved or complete
+                else:
+                    posts_to_save = posts
                 indexed_posts = []
-                for post in posts:
+                for post in posts_to_save:
                     if client.api == 'animepictures' and not post.get('tags'):
                         cached = db.execute('SELECT * FROM post_records WHERE source_id=? AND remote_id=?',
                                             (client.id, str(post['id']))).fetchone()
@@ -1113,16 +1137,17 @@ def save_crawl_batch(job, client, posts, batch, next_cursor, signature, complete
                     sort_key = post.get('_sort') or (post['id'] if isinstance(post['id'], int) else time.time())
                     record_id = db.save_post(post, client.id, sort_key, indexed_posts=indexed_posts)
                     if record_id is not None:
-                        db.execute('INSERT OR IGNORE INTO matches VALUES (?,?)', (job['search_id'], record_id))
-                db.execute('UPDATE searches SET cursor=?,offset=offset+1,page_signature=?,complete=? WHERE id=?',
-                           (next_cursor, signature, int(complete), job['search_id']))
+                        db.execute('INSERT OR IGNORE INTO matches VALUES (?,?)', (search_id, record_id))
+                if saved_through is None:
+                    db.execute('UPDATE searches SET cursor=?,offset=offset+1,page_signature=?,complete=? WHERE id=?',
+                               (next_cursor, signature, int(complete), search_id))
                 db.execute('UPDATE jobs SET progress=?,message=? WHERE id=?',
-                           (batch+1, f'{client.name}: batch {batch+1}, {len(posts)} posts saved', job['id']))
+                           (batch+1, message, job['id']))
                 # All crawls share this row. Take its lock after the page's other writes.
                 if indexed_posts:
                     db.update_post_index_progress(sum(created for _, created in indexed_posts),
                                                   max(record_id for record_id, _ in indexed_posts))
-            return
+            return finished
         except OperationalError as exc:
             if exc.args[0] not in (1205, 1213) or attempt == 2:
                 raise
@@ -1131,21 +1156,34 @@ def save_crawl_batch(job, client, posts, batch, next_cursor, signature, complete
 
 
 def crawl(job, payload):
+    if payload.get('refresh_complete'):
+        return
+    refresh = payload.get('refresh', False)
     for batch in range(int(job['progress']), int(payload['batches'])):
         check_stop(job['id'])
+        saved_through = None
         with database() as db:
             search = db.execute('SELECT * FROM searches WHERE id=?', (job['search_id'],)).fetchone()
             client = get_source(db, search['source_id'], require_enabled=True)
             delay = client.min_delay
+            if refresh:
+                checkpoint = db.execute('SELECT cursor,page_offset,page_signature,saved_through FROM crawl_refresh_checkpoints WHERE search_id=?',
+                                        (job['search_id'],)).fetchone()
+                if checkpoint:
+                    cursor, offset, previous_signature, saved_through = checkpoint
+                else:
+                    cursor, offset, previous_signature = None, 0, ''
+                    saved_through = db.execute('SELECT COALESCE(MAX(added_key),0) FROM matches').fetchone()[0]
+            else:
+                if search['complete']:
+                    return
+                cursor, offset, previous_signature = search['cursor'], search['offset'], search['page_signature']
         respect_download_backoff(job,client)
-        if search['complete']:
-            return
-        cursor = search['cursor']
         def paced():
             check_stop(job['id'])
             pace_search(delay, client.id)
             check_stop(job['id'])
-        batch_posts = client.fetch(search['tags'], cursor=cursor, offset=search['offset'], rating=search['rating'],
+        batch_posts = client.fetch(search['tags'], cursor=cursor, offset=offset, rating=search['rating'],
                                    limit=100, delay=delay, before_request=paced)
         check_stop(job['id'])
         multi_rating = ',' in search['rating']
@@ -1156,12 +1194,11 @@ def crawl(job, payload):
             if any(not isinstance(pid, int) for pid in ids) or ids != sorted(ids, reverse=True) or (cursor and any(pid >= int(cursor) for pid in ids)):
                 raise ValueError('The site did not honor ID ordering/cursor. Checkpoint retained; check its adapter.')
         signature = hashlib.sha256(json.dumps(client.page_ids if client.api == 'animepictures' and client.page_ids is not None else ids).encode()).hexdigest()
-        if (ids or client.page_ids) and client.cursor_kind == 'page' and signature == search['page_signature']:
+        if (ids or client.page_ids) and client.cursor_kind == 'page' and signature == previous_signature:
             raise ValueError('The site repeated the previous page. Check its pagination settings.')
         next_cursor = min(ids) if ids and client.cursor_kind == 'id' else client.next_cursor if client.cursor_kind == 'token' else None
         complete = client.exhausted if client.api == 'animepictures' or multi_rating else not ids or client.exhausted
-        save_crawl_batch(job, client, batch_posts, batch, next_cursor, signature, complete)
-        if complete:
+        if save_crawl_batch(job, client, batch_posts, batch, next_cursor, offset, signature, complete, saved_through):
             return
 
 
