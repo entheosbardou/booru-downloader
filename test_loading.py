@@ -52,6 +52,33 @@ class SearchIsolationTests(unittest.TestCase):
         self.assertEqual(unavailable,{2:'credentials unavailable'})
 
 
+class PixelHashTests(unittest.TestCase):
+    def test_normalizes_upstream_original_hashes_across_adapters(self):
+        danbooru = BooruSource(dict(api='danbooru', url='https://danbooru.donmai.us'))
+        post = danbooru.normalize({'id': 1, 'md5': 'a' * 32, 'media_asset': {'pixel_hash': 'b' * 32}})
+        self.assertEqual(post['remote_pixel_hash'], 'b' * 32)
+        self.assertEqual(post['remote_pixel_hash_algorithm'], 'danbooru-pixel-hash')
+        self.assertEqual(post['checksum'], 'a' * 32)
+
+        generic = BooruSource(dict(api='json', url='https://fixture.test',
+                                   mapping={'pixel_hash': 'image.digest', 'pixel_hash_algorithm': 'image.version'}))
+        post = generic.normalize({'id': 2, 'image': {'digest': 'opaque-123', 'version': 'example-v3'}})
+        self.assertEqual((post['remote_pixel_hash'], post['remote_pixel_hash_algorithm']), ('opaque-123', 'example-v3'))
+
+        e621 = BooruSource(dict(api='e621', url='https://fixture.test'))
+        post = e621.normalize({'id': 3, 'files': {'original': {'pixel_sha256': 'c' * 64}}})
+        self.assertEqual((post['remote_pixel_hash'], post['remote_pixel_hash_algorithm']), ('c' * 64, 'sha256'))
+        post = e621.normalize({'id': 4, 'file': {'pixel_hash': 'opaque-456'}})
+        self.assertEqual(post['remote_pixel_hash'], 'opaque-456')
+        self.assertNotIn('remote_pixel_hash_algorithm', post)
+
+    def test_excludes_preview_and_invalid_hashes(self):
+        source = BooruSource(dict(api='json', url='https://fixture.test'))
+        post = source.normalize({'id': 5, 'remote_pixel_hash': 'x' * 257, 'phash': 'abcd',
+                                 'files': {'preview': {'pixel_hash': 'preview-digest'}}})
+        self.assertNotIn('remote_pixel_hash', post)
+
+
 class FailureAttributionTests(unittest.TestCase):
     def test_summary_deduplicates_posts_and_preserves_source_categories(self):
         import re
@@ -70,20 +97,28 @@ class FailureAttributionTests(unittest.TestCase):
                 CREATE TABLE collection_sources (id INTEGER, source_id INTEGER, deleted_at TEXT);
                 CREATE TABLE jobs (search_id INTEGER, download_post_id INTEGER, status TEXT);
                 CREATE TABLE posts (id INTEGER, source_id INTEGER, source_text TEXT);
+                CREATE TABLE post_source_links (post_id INTEGER, position INTEGER, url TEXT NOT NULL);
                 INSERT INTO sources VALUES (2,'Example'),(3,'Empty');
                 INSERT INTO collection_sources VALUES (10,2,NULL),(11,2,'deleted');
-                INSERT INTO posts VALUES (1,2,'https://baraag.net/example'),(2,2,''),(3,2,char(9)),
-                    (4,2,'file:///example'),(5,2,NULL),(6,2,'ignored');
+                INSERT INTO posts VALUES (1,2,'unrelated text'),(2,2,''),(3,2,char(9)),
+                    (4,2,NULL),(5,2,'https://baraag.net/unlinked'),(6,2,'ignored');
+                INSERT INTO post_source_links VALUES (1,2,'https://baraag.net/two'),(1,0,'https://baraag.net/one'),
+                    (1,1,'file:///example'),(2,0,''),(3,0,''),(3,1,char(9)),(4,0,'file:///other'),(6,0,'ignored');
                 INSERT INTO jobs VALUES (10,1,'error'),(10,1,'error'),(10,2,'error'),(10,3,'error'),
                     (10,4,'error'),(10,5,'error'),(10,NULL,'error'),(10,6,'done'),(11,6,'error');
             """)
             db = types.SimpleNamespace(raw_execute=lambda sql, params: connection.execute(sql.replace('%s', '?'), params))
             rows = module.failure_source_attribution(db, (2, 3))
+            links = module.saved_source_attribution(db, (1, 2, 3, 5, 99))
         by_site = {row['site_name']: row for row in rows}
         self.assertEqual(by_site['Empty']['unique_posts'], 0)
         self.assertEqual(by_site['Example'], dict(source_id=2, site_name='Example', failed_jobs=7,
             jobs_without_post=1, unique_posts=5, missing_null=1, blank=1, whitespace_only=1,
-            source_present=2, contains_baraag=1, contains_file_uri=1))
+            source_present=2, contains_baraag=1, contains_file_uri=2))
+        self.assertEqual(links, {
+            '1': ['https://baraag.net/one', 'file:///example', 'https://baraag.net/two'],
+            '2': [''], '3': ['', '\t'], '5': [],
+        })
 
 
 class CatalogTests(unittest.TestCase):

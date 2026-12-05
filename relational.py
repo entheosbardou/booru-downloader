@@ -60,7 +60,7 @@ def post_value(row):
     remote=int(remote) if str(remote).isdigit() and len(str(remote))<19 else remote
     result={k:d.get(k) for k in ('post_url','rating','score','title','description','metadata_note',
         'file_url','preview_url','sample_url','file_ext','width','height','file_size','md5',
-        'checksum_algorithm','checksum','mime_type')}
+        'checksum_algorithm','checksum','mime_type','remote_pixel_hash','remote_pixel_hash_algorithm')}
     result.update(id=remote,tags=d.get('tags',d.get('tags_text','')) or '',
                   source=d.get('source_text') or '',_sort=d.get('sort_key') or 0)
     for k in ('file_url','preview_url','sample_url','file_ext','md5','checksum_algorithm','checksum'):
@@ -200,7 +200,17 @@ class Relational:
             prefix='' if role=='original' else role+'_'
             duration=post.get('duration') or post.get('video_duration')
             values=(record_id,role,0,post.get(key) or '',post.get('mime_type') if role=='original' else None,post.get('file_ext') if role=='original' else None,post.get(prefix+'width'),post.get(prefix+'height'),post.get('file_size' if role=='original' else role+'_file_size'),int(float(duration)*1000) if duration and role=='original' else None,post.get('md5') if role=='original' else None,post.get('checksum_algorithm') if role=='original' else None,post.get('checksum') if role=='original' else None)
-            self.raw_execute('INSERT INTO post_media(post_id,media_role,position,url,mime_type,extension,width,height,file_size_bytes,duration_ms,remote_md5,checksum_algorithm,checksum) VALUES('+','.join(['%s']*13)+') ON DUPLICATE KEY UPDATE '+','.join(k+'=VALUES('+k+')' for k in ('url','mime_type','extension','width','height','file_size_bytes','duration_ms','remote_md5','checksum_algorithm','checksum')),values)
+            pixel_hash = post.get('remote_pixel_hash') if role == 'original' else None
+            pixel_algorithm = post.get('remote_pixel_hash_algorithm') if pixel_hash else None
+            # MySQL evaluates these assignments in order. Compare the old checksum before replacing it.
+            same_file = "VALUES(checksum) <> '' AND checksum = VALUES(checksum) AND checksum_algorithm = VALUES(checksum_algorithm)"
+            pixel_updates = tuple(
+                f"{column}=CASE WHEN VALUES(remote_pixel_hash) IS NOT NULL THEN VALUES({column}) "
+                f"WHEN {same_file} THEN {column} ELSE NULL END"
+                for column in ('remote_pixel_hash_algorithm', 'remote_pixel_hash')
+            )
+            updates = pixel_updates + tuple(k+'=VALUES('+k+')' for k in ('url','mime_type','extension','width','height','file_size_bytes','duration_ms','remote_md5','checksum_algorithm','checksum'))
+            self.raw_execute('INSERT INTO post_media(post_id,media_role,position,url,mime_type,extension,width,height,file_size_bytes,duration_ms,remote_md5,checksum_algorithm,checksum,remote_pixel_hash,remote_pixel_hash_algorithm) VALUES('+','.join(['%s']*15)+') ON DUPLICATE KEY UPDATE '+','.join(updates),(*values,pixel_hash,pixel_algorithm))
         self.raw_execute('DELETE FROM post_source_links WHERE post_id=%s',(record_id,))
         links=post.get('source_urls') or post.get('sources') or str(post.get('source') or '').splitlines()
         if isinstance(links,str):links=links.splitlines()

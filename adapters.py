@@ -753,6 +753,31 @@ class BooruSource:
             post['md5'] = post['md5'] or (match.group(1).lower() if match else '')
             post['checksum_algorithm'] = 'md5'
             post['checksum'] = post['md5']
+        # These fields describe the original image, not a preview or a perceptual digest.
+        mapped_hash = post.pop('remote_pixel_hash', None)
+        mapped_algorithm = post.pop('remote_pixel_hash_algorithm', None)
+        files = raw.get('files')
+        for asset in ({'pixel_hash': mapped_hash, 'pixel_hash_algorithm': mapped_algorithm},
+                      post, raw.get('media_asset'), raw.get('file'),
+                      files.get('original') if isinstance(files, dict) else None, raw.get('original')):
+            if not isinstance(asset, dict):
+                continue
+            digest = asset.get('pixel_hash') or asset.get('pixelHash')
+            algorithm = asset.get('pixel_hash_algorithm') or asset.get('pixelHashAlgorithm')
+            if not digest:
+                if asset.get('pixel_sha256'):
+                    digest, algorithm = asset['pixel_sha256'], algorithm or 'sha256'
+                elif asset.get('pixel_md5'):
+                    digest, algorithm = asset['pixel_md5'], algorithm or 'md5'
+            if isinstance(digest, str) and re.fullmatch(r'[\x21-\x7e]{1,256}', digest.strip()):
+                if not algorithm and asset is raw.get('media_asset') and self.api == 'danbooru':
+                    host = urlparse(self.api_url).hostname or ''
+                    if host == 'donmai.us' or host.endswith('.donmai.us'):
+                        algorithm = 'danbooru-pixel-hash'
+                post['remote_pixel_hash'] = digest.strip()
+                if isinstance(algorithm, str) and re.fullmatch(r'[A-Za-z0-9_.:+/-]{1,80}', algorithm.strip()):
+                    post['remote_pixel_hash_algorithm'] = algorithm.strip()
+                break
         return post
 
     def fetch(self, tags, cursor=None, offset=0, limit=100, delay=2, before_request=None, retries=5, timeout=45, rating=''):

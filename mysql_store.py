@@ -171,5 +171,10 @@ def startup():
             if not db.execute("SELECT 1 FROM schema_migrations WHERE version='relational_v2'").fetchone():raise RuntimeError('Relational migration is incomplete; refusing to start workers')
             if not db.execute('SELECT 1 FROM schema_migrations WHERE version=?', (DOWNLOAD_COUNTS_VERSION,)).fetchone():
                 raise RuntimeError('Stored download counts must be backfilled before starting this version.')
+            pixel_hash_columns = db.raw_execute("""SELECT COUNT(*) FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='post_media'
+                  AND COLUMN_NAME IN ('remote_pixel_hash','remote_pixel_hash_algorithm')""").fetchone()[0]
+            if pixel_hash_columns != 2:
+                raise RuntimeError('Apply remote_pixel_hash_migration.sql before starting this version.')
             db.execute("UPDATE jobs SET status=CASE WHEN cancel=1 THEN 'stopped' ELSE 'queued' END,message='Recovered after restart' WHERE status='running'")
     finally:db.close()

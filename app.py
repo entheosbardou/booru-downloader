@@ -669,7 +669,7 @@ def saved_post_lookup():
                 FROM jobs j JOIN searches s ON s.id=j.search_id JOIN sources src ON src.id=s.source_id
                 LEFT JOIN posts p ON p.id=j.download_post_id WHERE j.id=?""",(int(job_text),)).fetchone()
         if remote_id:
-            rows=db.execute("""SELECT p.*,p.id AS record_id,s.id AS search_id,src.name AS site_name,src.id AS source_id,
+            rows=db.execute("""SELECT p.*,p.id AS record_id,MIN(s.id) AS search_id,src.name AS site_name,src.id AS source_id,
                 src.url,src.api,src.post_path,
                 EXISTS(SELECT 1 FROM post_media saved_media JOIN media_files saved_link ON saved_link.media_id=saved_media.id JOIN file_locations saved_location ON saved_location.file_id=saved_link.file_id WHERE saved_media.post_id=p.id AND saved_location.status='present') AS downloaded,
                 EXISTS(SELECT 1 FROM jobs j WHERE j.kind='download' AND j.status IN ('queued','running') AND j.download_post_id=p.id) AS queued

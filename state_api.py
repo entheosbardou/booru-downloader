@@ -14,6 +14,30 @@ JOB_COLUMNS = """j.id,j.kind,j.search_id,j.status,j.progress,j.total,j.message,j
     CASE WHEN j.kind='download' THEN (SELECT remote_id FROM posts WHERE id=j.download_post_id) END AS post_id"""
 
 
+def saved_source_attribution(db, record_ids):
+    placeholders = ','.join(['%s'] * len(record_ids))
+    rows = db.raw_execute(f"""
+        SELECT p.id, l.url
+        FROM posts p LEFT JOIN post_source_links l ON l.post_id=p.id
+        WHERE p.id IN ({placeholders})
+        ORDER BY p.id,l.position
+    """, record_ids)
+    links = {}
+    for record_id, url in rows.fetchall():
+        urls = links.setdefault(str(record_id), [])
+        if url is not None:
+            urls.append(url)
+    return links
+
+
+def attribution_request_ids(name, label):
+    values = request.args.getlist(name)
+    if not 1 <= len(values) <= 100 or any(not value.isascii() or not value.isdecimal() or len(value)>19
+                                            or not 1 <= int(value) < 2**63 for value in values):
+        raise ValueError(f'Supply between 1 and 100 valid {label}.')
+    return tuple(dict.fromkeys(map(int, values)))
+
+
 def failure_source_attribution(db, source_ids):
     placeholders = ','.join(['%s'] * len(source_ids))
     cursor = db.raw_execute(f"""
@@ -30,16 +54,29 @@ def failure_source_attribution(db, source_ids):
             FROM failed GROUP BY source_id
         ), targets AS (
             SELECT DISTINCT source_id, download_post_id FROM failed WHERE download_post_id IS NOT NULL
-        ), attribution_counts AS (
-            SELECT t.source_id, COUNT(*) AS unique_posts,
-                   SUM(p.source_text IS NULL) AS missing_null,
-                   SUM(p.source_text IS NOT NULL AND CHAR_LENGTH(p.source_text)=0) AS blank,
-                   SUM(COALESCE(REGEXP_LIKE(p.source_text,'^[[:space:]]+$'),0)) AS whitespace_only,
-                   SUM(COALESCE(REGEXP_LIKE(p.source_text,'[^[:space:]]'),0)) AS source_present,
-                   SUM(COALESCE(LOCATE('baraag.net',LOWER(p.source_text))>0,0)) AS contains_baraag,
-                   SUM(COALESCE(LOCATE('file://',LOWER(p.source_text))>0,0)) AS contains_file_uri
+        ), post_attribution AS (
+            SELECT t.source_id, t.download_post_id,
+                   MAX(CASE
+                       WHEN REGEXP_LIKE(l.url,'[^[:space:]]') THEN 3
+                       WHEN REGEXP_LIKE(l.url,'^[[:space:]]+$') THEN 2
+                       WHEN CHAR_LENGTH(l.url)=0 THEN 1
+                       ELSE 0
+                   END) AS attribution_state,
+                   MAX(COALESCE(LOCATE('baraag.net',LOWER(l.url))>0,0)) AS contains_baraag,
+                   MAX(COALESCE(LOCATE('file://',LOWER(l.url))>0,0)) AS contains_file_uri
             FROM targets t JOIN posts p ON p.id=t.download_post_id AND p.source_id=t.source_id
-            GROUP BY t.source_id
+            LEFT JOIN post_source_links l ON l.post_id=t.download_post_id
+            GROUP BY t.source_id,t.download_post_id
+        ), attribution_counts AS (
+            SELECT source_id, COUNT(*) AS unique_posts,
+                   SUM(attribution_state=0) AS missing_null,
+                   SUM(attribution_state=1) AS blank,
+                   SUM(attribution_state=2) AS whitespace_only,
+                   SUM(attribution_state=3) AS source_present,
+                   SUM(contains_baraag) AS contains_baraag,
+                   SUM(contains_file_uri) AS contains_file_uri
+            FROM post_attribution
+            GROUP BY source_id
         )
         SELECT src.id AS source_id, src.name AS site_name,
                COALESCE(j.failed_jobs,0) AS failed_jobs,
@@ -61,18 +98,22 @@ def failure_source_attribution(db, source_ids):
 
 def register_state_routes(app, *, database, source_client, search_display_name,
                           read_setting, root, progress_guard, transfer_progress):
+    @app.get('/api/saved-posts/source-attribution')
+    def saved_post_attribution():
+        record_ids = attribution_request_ids('record_id', 'local post record IDs')
+        with database() as db:
+            links = saved_source_attribution(db, record_ids)
+        return jsonify(source_attribution_by_record_id=links)
+
     @app.get('/api/jobs/failures/source-attribution')
     def failed_job_attribution():
-        values = request.args.getlist('source_id')
-        if not 1 <= len(values) <= 100 or any(not value.isascii() or not value.isdecimal() or len(value)>19
-                                                or not 1 <= int(value) < 2**63 for value in values):
-            raise ValueError('Supply between 1 and 100 valid source IDs.')
-        source_ids = tuple(dict.fromkeys(map(int, values)))
+        source_ids = attribution_request_ids('source_id', 'source IDs')
         with database() as db:
             rows = failure_source_attribution(db, source_ids)
         found = {row['source_id'] for row in rows}
         return jsonify(sites=rows, unknown_source_ids=[source_id for source_id in source_ids if source_id not in found],
-                       count_basis='Saved Source attribution for distinct posts with currently failed jobs')
+                       count_basis='post_source_links.url for distinct posts with currently failed jobs',
+                       missing_basis='missing_null counts posts with no saved attribution link rows')
 
     def legacy_jobs(db):
         return db.execute(f'''SELECT {JOB_COLUMNS}

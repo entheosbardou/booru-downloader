@@ -225,6 +225,8 @@ CREATE TABLE `post_media` (
   `remote_md5` varchar(128) COLLATE utf8mb4_0900_bin DEFAULT NULL,
   `checksum_algorithm` varchar(16) COLLATE utf8mb4_0900_bin DEFAULT NULL,
   `checksum` varchar(256) COLLATE utf8mb4_0900_bin DEFAULT NULL,
+  `remote_pixel_hash` varchar(256) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL,
+  `remote_pixel_hash_algorithm` varchar(80) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `post_role_position` (`post_id`,`media_role`,`position`),
   KEY `idx_gallery_remote_md5` (`remote_md5`),
