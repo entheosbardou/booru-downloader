@@ -1611,9 +1611,11 @@ register_media_routes(app, database=database, get_source=get_source,
                       read_setting=read_setting, refresh_expiring_media=refresh_expiring_media,
                       display_source=display_source)
 from browse_api import register_browse_routes
-register_browse_routes(app, database=database, scoped_searches=scoped_searches,
-                       get_source=display_source, positive=positive,
-                       tag_database=lambda:database(wait_for_reads=True), download_root=ROOT)
+download_checks = register_browse_routes(
+    app, database=database, scoped_searches=scoped_searches, get_source=display_source,
+    positive=positive, tag_database=lambda:database(wait_for_reads=True), download_root=ROOT,
+    download_check_directory=DATA / 'download-check-queue',
+)
 from state_api import register_state_routes
 register_state_routes(app, database=database, source_client=source_client,
                       search_display_name=search_display_name, read_setting=read_setting,
@@ -1625,6 +1627,7 @@ if os.environ.get('DISABLE_WORKER') != '1':
     threading.Thread(target=archived_source_cleanup_worker,name='archived-site-cleanup',daemon=True).start()
     threading.Thread(target=tag_index.run,args=(database,app.logger),name='saved-tag-index',daemon=True).start()
     threading.Thread(target=download_counts.run,args=(database,app.logger),name='download-counts',daemon=True).start()
+    threading.Thread(target=download_checks.run, name='download-checks', daemon=True).start()
     for kind, count in [('crawl', SEARCH_WORKERS), ('download', DOWNLOAD_WORKERS)]:
         for index in range(count):
             threading.Thread(target=worker, args=(kind,), name=f'{kind}-worker-{index+1}', daemon=True).start()

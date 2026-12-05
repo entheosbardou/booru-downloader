@@ -12,10 +12,12 @@ import types
 import unittest
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from adapters import BooruSource
+from download_check_queue import DownloadCheckQueue
 from relational import Relational
 
 
@@ -39,6 +41,37 @@ class Registrar:
     def register(self,method,path):
         def decorator(fn): self.routes[method,path]=fn;return fn
         return decorator
+
+
+class DownloadCheckQueueTests(unittest.TestCase):
+    def test_reopens_queue_in_order_and_deduplicates_active_checks(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            checked = []
+
+            def check(collection_id):
+                checked.append(collection_id)
+                running = worker.enqueue(collection_id)
+                self.assertEqual(running['status'], 'running')
+                if collection_id == 2:
+                    return dict(error='Storage unavailable.')
+                return dict(checked_files=1)
+
+            original = DownloadCheckQueue(root, check, Mock())
+            first = original.enqueue(2)
+            original.enqueue(1)
+            self.assertEqual(original.enqueue(2), first)
+            # Simulate a shutdown after claiming the first entry.
+            original._save(2, dict(first, status='running'))
+
+            worker = DownloadCheckQueue(root, check, Mock())
+            self.assertTrue(worker.run_next())
+            self.assertEqual(worker.status(2), dict(status='failed', error='Storage unavailable.'))
+            self.assertTrue(worker.run_next())
+            self.assertEqual(worker.status(1), dict(status='done', checked_files=1))
+            self.assertFalse(worker.run_next())
+            self.assertEqual(checked, [2, 1])
+            self.assertEqual(worker.enqueue(2)['status'], 'queued')
 
 
 class SearchIsolationTests(unittest.TestCase):

@@ -5,6 +5,7 @@ from threading import Lock
 from flask import Response, jsonify, request
 from relational import post_value
 from download_counts import downloaded_post
+from download_check_queue import DownloadCheckQueue
 from download_verification import verify_collection_downloads
 import tag_index
 
@@ -252,7 +253,8 @@ def build_posts(db, rows, get_source, with_status):
     return result
 
 
-def register_browse_routes(app, *, database, scoped_searches, get_source, positive, tag_database=None, download_root=None):
+def register_browse_routes(app, *, database, scoped_searches, get_source, positive,
+                           tag_database=None, download_root=None, download_check_directory=None):
     verification_slot = Lock()
     tag_database = tag_database or database
 
@@ -289,26 +291,51 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
     def collection_download_status(gid):
         return jsonify(collection_download_totals(gid))
 
+    def collection_search_ids(gid):
+        with database() as db:
+            return [search['id'] for search in scoped_searches(db, gid=gid)]
+
+    def verify_downloads(gid, ids):
+        try:
+            checked = verify_collection_downloads(database, ids, download_root)
+            return dict(collection_download_totals(gid), checked_files=checked)
+        except ValueError as exc:
+            return dict(error=str(exc))
+        except OSError:
+            app.logger.exception('Could not read download storage during verification')
+            return dict(error='Could not read download storage. Check the storage connection and retry.')
+
     @app.post('/api/collections/<int:gid>/download-status')
     def check_collection_downloads(gid):
-        with database() as db:
-            ids = [search['id'] for search in scoped_searches(db, gid=gid)]
+        ids = collection_search_ids(gid)
 
         def check():
             if not verification_slot.acquire(blocking=False):
                 return dict(error='A collection download check is already running.')
             try:
-                checked = verify_collection_downloads(database, ids, download_root)
-                return dict(collection_download_totals(gid), checked_files=checked)
-            except ValueError as exc:
-                return dict(error=str(exc))
-            except OSError:
-                app.logger.exception('Could not read download storage during verification')
-                return dict(error='Could not read download storage. Check the storage connection and retry.')
+                return verify_downloads(gid, ids)
             finally:
                 verification_slot.release()
 
         return search_response(app, check, True, label='Download verification', stream_header='X-Download-Check-Stream')
+
+    if download_check_directory is not None:
+        def run_download_check(gid):
+            with verification_slot:
+                return verify_downloads(gid, collection_search_ids(gid))
+
+        download_checks = DownloadCheckQueue(download_check_directory, run_download_check, app.logger)
+
+        @app.route('/api/collections/<int:gid>/download-check', methods=['GET', 'POST'])
+        def collection_download_check(gid):
+            collection_search_ids(gid)
+            if request.method == 'POST':
+                return jsonify(download_checks.enqueue(gid)), 202
+            response = jsonify(download_checks.status(gid))
+            response.cache_control.no_store = True
+            return response
+    else:
+        download_checks = None
 
     @app.get('/api/collections/<int:gid>/posts/page')
     @app.get('/api/searches/<int:sid>/posts/page')
@@ -420,5 +447,7 @@ def register_browse_routes(app, *, database, scoped_searches, get_source, positi
               ','.join('?' for _ in search_ids)+') AND p.id IN ('+','.join('?' for _ in ids)+')',
               (*search_ids,*ids)).fetchall()
         return jsonify(posts=[dict(record_id=r['record_id'],downloaded=bool(r['downloaded']),queued=bool(r['queued'])) for r in rows])
+
+    return download_checks
 
 

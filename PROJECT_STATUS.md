@@ -1,5 +1,11 @@
 # Project status
 
+## Queued collection download checks (December 4, 2026)
+
+- **Check downloads** queues the selected collection for background verification. The collection shows when its check is queued or running and displays the result when it finishes. Checks run one at a time, repeated clicks share the pending check, and the worker resumes interrupted checks from the app's persistent `/data` volume.
+- The browser uses `GET` and `POST /api/collections/<id>/download-check`. Existing download-status API calls still work. No MySQL schema change is required.
+- Python compilation, 51 isolated tests, JavaScript checks, Compose validation, and a clean image build passed. A Flask test with synthetic data verified two queued collections, duplicate submissions, completion, and the existing API. The candidate on `linux-docker` is `booru-downloader:queue-download-checks` (`sha256:04bf1ed9774a6aa2f3bac159d9888aaa3725000c52d9425a1617f939da24f714`). Production deployment is pending.
+
 ## Saved Source links for Booru Manager (December 4, 2026)
 
 - The candidate reads saved attribution from `post_source_links.url`. `GET /api/saved-posts/source-attribution` returns a batch of ordered link lists keyed by local post record ID. An existing post with no link rows returns an empty list. The manager uses the route for particular posts, download jobs, and opted-in collection pages.
