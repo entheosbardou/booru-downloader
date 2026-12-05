@@ -30,8 +30,10 @@ function testScriptsInitializeInPageOrder(){
  rt.run("state.collections=[{id:1,count:9,downloaded:6}];active='g-1';renderSelectedResultTotals()");
  assert.equal(node('count').textContent,'9 saved · 6 downloaded · 3 remaining');
  rt.run("state.searches=[{id:7,enabled:true,busy:false,complete:0,older_complete:1,refresh_pending:1}];active=7;setBusyControls()");
- assert.equal(node('resume').disabled,true);
+ assert.equal(node('resume').disabled,false);
  assert.equal(node('refresh').disabled,false);
+ rt.run("state.searches[0].complete=1;state.searches[0].refresh_pending=0;setBusyControls()");
+ assert.equal(node('resume').disabled,true);
 }
 async function testActivityUsesFullCountsAndSeparatePages(){
  const nodes=new Map(), requests=[], lists={};

@@ -498,15 +498,28 @@ def scoped_searches(db, sid=None, gid=None, include_deleted=False):
 def queue_saved_crawls(db, searches, clients, batches, refresh, unavailable):
     # Call under the dispatcher lock so the pending check and enqueue are serialized.
     jobs, skipped = [], []
-    for search in searches:
+    if not searches:
+        return jobs, skipped
+    search_ids = [search['id'] for search in searches]
+    placeholders = ','.join('?' for _ in search_ids)
+    # Read both checkpoints and pending jobs together so a finishing check cannot
+    # leave us with stale refresh progress and a job that looks idle.
+    states = db.execute(f"""SELECT s.id,s.source_id,s.complete,
+          r.search_id IS NOT NULL AS refresh_pending,
+          EXISTS(SELECT 1 FROM jobs j WHERE j.search_id=s.id AND j.kind='crawl'
+                 AND j.status IN ('queued','running')) AS busy
+        FROM searches s LEFT JOIN crawl_refresh_checkpoints r ON r.search_id=s.id
+        WHERE s.id IN ({placeholders}) ORDER BY s.id""", search_ids).fetchall()
+    for search in states:
         sid, source_id = search['id'], search['source_id']
-        reason = 'already running' if crawl_pending(db, sid) else unavailable.get(source_id)
-        if not reason and search['complete'] and not refresh:
+        resume_refresh = bool(refresh or search['refresh_pending'])
+        reason = 'already running' if search['busy'] else unavailable.get(source_id)
+        if not reason and search['complete'] and not resume_refresh:
             reason = 'exhausted'
         if reason:
             skipped.append(dict(search_id=sid, site=clients[source_id].name, reason=reason))
             continue
-        jobs.append(db.create_job('crawl', sid, {'batches': batches, 'refresh': refresh}, batches))
+        jobs.append(db.create_job('crawl', sid, {'batches': batches, 'refresh': resume_refresh}, batches))
     return jobs, skipped
 
 
@@ -546,7 +559,7 @@ def crawl_saved_searches_by_site():
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
         clients,unavailable=prepare_sites(db,source_ids,get_source)
-        searches = db.execute(f'''SELECT s.id,s.source_id,s.complete
+        searches = db.execute(f'''SELECT s.id
           FROM searches s JOIN collections c ON c.id=s.collection_id
           WHERE s.source_id IN ({placeholders}) AND s.deleted_at IS NULL AND c.deleted_at IS NULL
           ORDER BY s.id''', source_ids).fetchall()
@@ -1123,7 +1136,7 @@ def save_crawl_batch(job, client, posts, batch, next_cursor, offset, signature, 
                     elif complete:
                         message += '; reached the end of site results'
                     elif batch + 1 == job['total']:
-                        message += '; run the newest check again to continue'
+                        message += '; resume from saved progress to continue'
                     finished = reached_saved or complete
                 else:
                     posts_to_save = posts

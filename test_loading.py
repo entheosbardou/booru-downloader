@@ -5,12 +5,13 @@ this checks handler behavior, not Flask HTTP integration or MySQL query plans.
 """
 import importlib.util
 import io
+import os
 import sqlite3
 import sys
 import threading
 import types
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -230,6 +231,47 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(len(result['sources']),2)
         self.assertTrue(result['sources'][0]['config_error'])
         self.assertTrue(result['sources'][1]['enabled'])
+
+
+class CrawlResumeTests(unittest.TestCase):
+    def test_saved_resume_prefers_pending_refresh_and_skips_exhausted_or_busy_searches(self):
+        work = self.enterContext(TemporaryDirectory())
+        with patch.dict(os.environ, {'DISABLE_WORKER':'1','DATA_DIR':work}), patch('mysql_store.startup'):
+            import app
+
+        class Connection(sqlite3.Connection):
+            def create_job(self, kind, search_id, payload, total):
+                return self.execute('INSERT INTO jobs(kind,search_id,status,refresh,total) VALUES (?,?,?,?,?)',
+                                    (kind,search_id,'queued',payload['refresh'],total)).lastrowid
+
+        for path, body, expected in (
+            ('/api/searches/crawl-by-site', {'source_ids':[1],'mode':'resume'}, [(1,1),(2,0),(5,1)]),
+            ('/api/collections/1/resume', {}, [(1,1),(2,0),(5,1)]),
+            ('/api/searches/1/resume', {}, [(1,1)]),
+        ):
+            with self.subTest(path=path), closing(sqlite3.connect(':memory:',factory=Connection)) as db:
+                db.row_factory=sqlite3.Row
+                db.executescript("""
+                    CREATE TABLE collections(id,deleted_at);
+                    CREATE TABLE searches(id,source_id,collection_id,complete,deleted_at);
+                    CREATE TABLE jobs(id INTEGER PRIMARY KEY,kind,search_id,status,refresh,total);
+                    CREATE TABLE crawl_refresh_checkpoints(search_id PRIMARY KEY);
+                    INSERT INTO collections VALUES(1,NULL);
+                    INSERT INTO searches VALUES(1,1,1,1,NULL),(2,1,1,0,NULL),(3,1,1,1,NULL),
+                        (4,1,1,1,NULL),(5,1,1,0,NULL);
+                    INSERT INTO crawl_refresh_checkpoints VALUES(1),(4),(5);
+                    INSERT INTO jobs VALUES(1,'crawl',4,'running',1,10);
+                """)
+                with patch.object(app,'database',lambda: nullcontext(db)), \
+                     patch.object(app,'prepare_sites',return_value=({1:types.SimpleNamespace(name='Fixture')},{})):
+                    response=app.app.test_client().post(path,json={**body,'batches':10})
+                self.assertEqual(response.status_code,200,response.get_data(as_text=True))
+                self.assertEqual(response.json['queued'],len(expected))
+                self.assertEqual([tuple(row) for row in db.execute(
+                    'SELECT search_id,refresh FROM jobs WHERE id>1 ORDER BY id')],expected)
+                if path != '/api/searches/1/resume':
+                    self.assertEqual({row['search_id']:row['reason'] for row in response.json['skipped']},
+                                     {3:'exhausted',4:'already running'})
 
 
 class CollectionDownloadStatusTests(unittest.TestCase):
