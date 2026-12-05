@@ -315,7 +315,7 @@ def save_source(source_id=None):
                 if body.get('reset_alias_crawl_positions') is not True:
                     raise ValueError('Select “Reset crawl positions for changed aliases” to save. Saved posts are kept.')
                 placeholders = ','.join('%s' for _ in reset_ids)
-                db.raw_execute(f"""UPDATE collection_sources SET cursor=NULL, page_offset=0,
+                db.raw_execute(f"""UPDATE collection_sources SET `cursor`=NULL, page_offset=0,
                     page_signature='', complete=0 WHERE id IN ({placeholders})""", reset_ids)
                 db.raw_execute(f'DELETE FROM crawl_refresh_checkpoints WHERE search_id IN ({placeholders})', reset_ids)
                 # Preserve job history while preventing retries from reusing a superseded crawl.
