@@ -73,6 +73,20 @@ async function testActivityUsesFullCountsAndSeparatePages(){
  assert.match(requests.at(-1),/download_page=2&crawl_page=1$/);
  assert.deepEqual(lists.download.map(job=>job.id),[2]);
  assert.equal(node('download-queue-previous').disabled,false);
+
+ const batches=[], notices=[];
+ const cursor={after:1000,through:1007};
+ Object.assign(rt.context,{loadJobBatch:async(path,body)=>{
+  if (path.startsWith('/activity')) return payload(2);
+  assert.equal(path,'/jobs/clear-queue?batch=1');
+  assert.equal(node('stop-downloads').disabled,true);
+  batches.push(body.cursor);
+  return body.cursor ? {cleared:7,cursor:null} : {cleared:1000,cancelled_bulk:1,cursor};
+ },recordNotice:message=>notices.push(message)});
+ rt.run('api=loadJobBatch;toast=recordNotice');
+ await node('clear-queue').onclick();
+ assert.deepEqual(batches,[null,cursor]);
+ assert.match(notices[0],/1007 pending tasks removed.*1 bulk requests cancelled/);
 }
 const image=()=>({isConnected:true,src:'',addEventListener(){}});
 const busy=()=>({ok:false,status:503,headers:{get:name=>name==='X-Preview-Busy'?'1':'60'},body:{cancel:async()=>{}}});

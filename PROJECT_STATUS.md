@@ -1,5 +1,11 @@
 # Project status
 
+## Bulk download queue migration (December 14, 2026)
+
+- Applied `bulk_downloads_migration.sql` on production MySQL after the operator waived the backup. Verified both empty bulk tables, the nullable job-origin column, the dispatcher index, and all six foreign keys before inserting `bulk_downloads_v1`.
+- The existing Portainer stack recovered automatically. GHCR `latest` is running revision `b1589b1f19753c81034ec31c953a02408cc9164c` (image ID `sha256:ed43d47ffb2b1814110fecd7d7ad86c9e2828ba827d4965cbb283f4c92be6f36`). Docker reported healthy and `/api/health` returned HTTP 200. The MySQL app account read the new marker and bulk request list successfully.
+- The full `/api/activity?paged=1` request exceeded the 15-second verification timeout. MySQL showed long-running Activity revision queries and dispatcher lock waits after startup. The live bulk enqueue path remains untested.
+
 ## E-Shuushuu query aliases (December 5, 2026)
 
 - Production returned HTTP 500 when resetting alias crawl positions because MySQL treats `cursor` as a reserved identifier. The candidate quotes the column name. The real Flask save and resume routes passed on isolated MySQL 8.0.46 with the application schema. Both checkpoints reset, the alias persisted, and the saved post remained. The clean build `booru-downloader:eshuushuu-alias-mysql-fix` on `linux-docker` has image ID `sha256:146383af3e50811c851affe62d393873dc17104aeba2f9c150f42bed38eca6c1`. All 56 isolated Python tests, Python compilation, JavaScript checks, and Compose validation passed. Production rollout is pending.

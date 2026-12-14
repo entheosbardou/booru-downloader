@@ -20,6 +20,8 @@ function renderLibrary(){const root=$('search-list');root.replaceChildren();if(!
 function renderPosts(){const grid=$('grid'),signature=visiblePostSignature(current,$('previews').checked);if(current.length&&grid.dataset.postSignature===signature){refreshPostCardStates(grid,current,selected,state.settings.default_path);return}const previousCount=grid.children.length,append=current.length>previousCount&&previousCount>0&&grid.dataset.postSignature===visiblePostSignature(current.slice(0,previousCount),$('previews').checked);grid.dataset.postSignature=current.length?signature:'';if(append)refreshPostCardStates(grid,current,selected,state.settings.default_path);else grid.replaceChildren();if(!current.length){const empty=el('div',undefined,'empty'),found=activeSearch(),children=found?.children?state.searches.filter(s=>found.children.includes(s.id)):found?[found]:[],failed=children.filter(s=>s.last_crawl?.status==='error'),busy=children.some(s=>s.busy);empty.append(el('strong',failed.length?'Some sites could not be searched':busy?'Search still in progress':'No matching results'),el('p',failed.length?'An API failure is different from zero matches. See the site errors below or expand Activity.':busy?'Results will appear as queued sites finish.':downloadFilter()!=='all'?'Try a different download status or tag filter.':'Each site uses its own tags and filters. Try another tag or clear the local filter.'));for(const child of failed)empty.append(el('p',child.site_name+': '+child.last_crawl.message));grid.append(empty);return}for(const p of (append?current.slice(previousCount):current)){const card=el('article',undefined,'card'),thumb=el('div',undefined,'thumb'),preview=safeURL(p.preview_url,postSource(p)),localPreview=p.downloaded?'/api/posts/'+p.record_id+'/thumbnail':null;card.dataset.recordId=p.record_id;if($('previews').checked&&(localPreview||preview)){const img=el('img');img.src=localPreview||preview;img.alt=`Preview of post ${p.id}`;img.loading='lazy';img.referrerPolicy='no-referrer';img.onerror=()=>{if(localPreview&&img.src.includes('/thumbnail')&&preview){img.src=preview;return}if(!img.dataset.retried){img.dataset.retried='1';enqueuePreviewFallback(img,p.record_id,()=>{thumb.replaceChildren(el('span','PREVIEW UNAVAILABLE'));thumb.title='The source thumbnail could not be loaded. Use View post to check the original.'})}else{thumb.replaceChildren(el('span','PREVIEW UNAVAILABLE'));thumb.title='The source thumbnail could not be loaded. Use View post to check the original.'}};thumb.append(img)}else{thumb.textContent=!$('previews').checked?'PREVIEW HIDDEN':p.preview_url?'INVALID PREVIEW URL':'PREVIEW NOT PROVIDED';if(p.preview_url)thumb.title='Preview URLs must use HTTPS without embedded credentials or a custom port.'};const body=el('div',undefined,'card-body'),top=el('div',undefined,'card-top'),label=el('label'),check=el('input');check.type='checkbox';updatePostSelection(check,p,selected);check.onchange=()=>{check.checked?selected.set(p.record_id,canQueuePost(p)):selected.delete(p.record_id);setBusyControls()};label.append(check,el('span',`#${p.id}`));top.append(label,el('span',(postSource(p)?.rating_labels||{})[p.rating]||p.rating,'badge'+(p.rating===postSource(p)?.safe_rating?' safe':'')));if(p.downloaded)top.append(el('span','Saved','badge done'));const tags=el('p',p.tags||p.metadata_note||'No tags provided','tagline');tags.title=p.tags||p.metadata_note||'';const foot=el('div',undefined,'card-foot'),link=el('a','View post ↗');link.href=p.post_url;link.target='_blank';link.rel='noopener noreferrer';foot.append(el('span',`${p.width} × ${p.height}`),link);const download=el('button',p.queued?'Queued':p.downloaded?'Open saved file':'Download','entry-download');download.disabled=p.queued||(!p.downloaded&&!state.settings.default_path);download.onclick=()=>p.downloaded?window.open(`/api/posts/${p.record_id}/file`,'_blank','noopener'):queueDownloads([p.record_id]);const skip=el('button','Skip post','entry-skip');skip.title='Skip this post and posts linked through shared files, and delete their downloaded files';skip.onclick=()=>skipPost(p.record_id);body.append(el('small',p.site_name||'','muted'),top,tags,foot,download,skip);card.append(thumb,body);grid.append(card)}}
 const activityKinds = ['download', 'crawl'];
 const activityPage = {download: 1, crawl: 1};
+const queueActionButtons = ['clear-queue', 'stop-downloads', 'restart-stopped', 'clear-errors', 'retry-failed'];
+let queueActionRunning = false;
 
 function renderJobs() {
     const counts = state.activity || {};
@@ -31,6 +33,7 @@ function renderJobs() {
     $('retry-failed').disabled = !counts.error;
     $('restart-stopped').disabled = !counts.stopped;
     $('stop-downloads').disabled = !(state.activity_by_kind.download.running || state.activity_by_kind.download.queued || bulkQueueing);
+    if (queueActionRunning) for (const id of queueActionButtons) $(id).disabled = true;
     renderBulkDownloads(bulk);
 
     for (const kind of activityKinds) {
@@ -259,7 +262,40 @@ async function removePosts(ids){
   }
   toast(`Removed ${removed.size.toLocaleString()} of ${ids.length.toLocaleString()} post(s). Deleted ${deletedFiles.toLocaleString()} file(s).${error?` ${error}`:''}`,!!error);
 }
-function retryMessage(r){return `${r.retried} task(s) queued to resume.`+(r.skipped.length?` ${r.skipped.length} unchanged: ${r.skipped[0].reason}`:'')}
+function retryMessage(r){const count=r.skippedCount??r.skipped.length;return `${r.retried} task(s) queued to resume.`+(count?` ${count} unchanged. ${r.skipped[0].reason}`:'')}
+
+async function runQueueAction(id, message) {
+    if (queueActionRunning) return;
+    queueActionRunning = true;
+    for (const name of queueActionButtons) $(name).disabled = true;
+    const button = $(id);
+    const label = button.textContent;
+    const result = {cleared:0, changed:0, retried:0, cancelled_bulk:0, skippedCount:0, skipped:[]};
+    let cursor = null;
+    try {
+        button.textContent = `${label}…`;
+        do {
+            const batch = await api(`/jobs/${id}?batch=1`, {cursor}, {timeout:60000});
+            for (const field of ['cleared', 'changed', 'retried', 'cancelled_bulk']) result[field] += batch[field] || 0;
+            if (batch.skipped?.length) {
+                result.skippedCount += batch.skipped.length;
+                if (!result.skipped.length) result.skipped.push(batch.skipped[0]);
+            }
+            cursor = batch.cursor;
+            const changed = result.cleared + result.changed + result.retried;
+            if (cursor) button.textContent = `${label} (${changed.toLocaleString()})…`;
+        } while (cursor);
+        toast(message(result));
+    } catch (error) {
+        const changed = result.cleared + result.changed + result.retried;
+        toast(`${error.message} Earlier batches committed changes to ${changed.toLocaleString()} tasks.`, true);
+    } finally {
+        button.textContent = label;
+        queueActionRunning = false;
+        if (state.activity_by_kind) renderJobs();
+        refreshActivity();
+    }
+}
 async function skipPost(recordId){
   if(!window.confirm('Skip this post and all posts linked through shared files across saved searches, and permanently delete their downloaded files?'))return;
   try{
@@ -272,12 +308,12 @@ async function skipPost(recordId){
     await refreshFailures(true);
   }catch(e){toast(e.message,true)}
 }
-$('retry-failed').onclick=async()=>{$('retry-failed').disabled=true;await action(()=>api('/jobs/retry-failed',{}),retryMessage);await refreshFailures(true)};
-$('restart-stopped').onclick=()=>action(()=>api('/jobs/restart-stopped',{}),retryMessage);
-$('clear-errors').onclick=()=>action(()=>api('/jobs/clear-errors',{}),r=>`${r.cleared} failed or stopped tasks cleared from activity.`);
+$('retry-failed').onclick=()=>runQueueAction('retry-failed',retryMessage);
+$('restart-stopped').onclick=()=>runQueueAction('restart-stopped',retryMessage);
+$('clear-errors').onclick=()=>runQueueAction('clear-errors',r=>`${r.cleared} failed or stopped tasks cleared from activity.`);
 $('clear-completed').onclick=()=>action(()=>api('/jobs/clear-completed',{}),r=>`${r.cleared} completed tasks cleared from activity.`);
-$('clear-queue').onclick=()=>action(()=>api('/jobs/clear-queue',{}),r=>`${r.cleared} pending tasks removed.${r.cancelled_bulk?` ${r.cancelled_bulk} bulk requests cancelled.`:''} Running tasks will finish.`);
-$('stop-downloads').onclick=()=>action(()=>api('/jobs/stop-downloads',{}),'Download stop requested.');
+$('clear-queue').onclick=()=>runQueueAction('clear-queue',r=>`${r.cleared} pending tasks removed.${r.cancelled_bulk?` ${r.cancelled_bulk} bulk requests cancelled.`:''} Running tasks will finish.`);
+$('stop-downloads').onclick=()=>runQueueAction('stop-downloads',r=>`Stop requested for ${r.changed.toLocaleString()} downloads.${r.cancelled_bulk?` ${r.cancelled_bulk} bulk requests cancelled.`:''}`);
 try{$('previews').checked=localStorage.getItem('show-previews')!=='false'}catch{$('previews').checked=true}
 $('previews').onchange=()=>{try{localStorage.setItem('show-previews',String($('previews').checked))}catch{}renderPosts()};
 let filterTimer;$('filter').oninput=()=>{clearTimeout(filterTimer);filterTimer=setTimeout(()=>{page=1;loadPosts().catch(e=>toast(e.message,true))},350)};

@@ -46,6 +46,7 @@ WAKE = threading.Event()
 SEARCH_WORKERS = 3
 DOWNLOAD_WORKERS = 10
 DOWNLOADS_PER_SITE = 5
+JOB_ACTION_BATCH = 1000
 DOWNLOAD_EXTENSIONS = frozenset({
     'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'tif', 'tiff', 'svg',
     'jxl', 'zip', 'mp4', 'webm', 'swf',
@@ -882,18 +883,75 @@ def stop(jid):
 
 @app.post('/api/jobs/stop-downloads')
 def stop_downloads():
-    with database() as db:
-        bulk_downloads.cancel(db)
-        db.execute("UPDATE jobs SET cancel=1,status=CASE WHEN status='queued' THEN 'stopped' ELSE status END WHERE kind='download' AND status IN ('queued','running')")
-    return jsonify(ok=True)
+    def start(db, through):
+        cancelled = bulk_downloads.cancel(db)
+        running = db.execute("""UPDATE jobs SET cancel=1
+            WHERE id<=? AND kind='download' AND status='running' AND cancel=0
+            ORDER BY id LIMIT ?""", (through, JOB_ACTION_BATCH)).rowcount
+        return dict(cancelled_bulk=cancelled, changed=running)
+
+    return job_action(('queued', 'running'), 'changed',
+                      "cancel=1,status=CASE WHEN status='queued' THEN 'stopped' ELSE status END",
+                      condition=" AND kind='download' AND (status='queued' OR cancel=0)",
+                      start=start, ok=True)
 
 
 @app.post('/api/jobs/clear-queue')
 def clear_queue():
-    with database() as db:
-        cancelled = bulk_downloads.cancel(db)
-        count = db.execute("UPDATE jobs SET status='cleared',cancel=1,message='Removed from queue' WHERE status='queued'").rowcount
-    return jsonify(cleared=count,cancelled_bulk=cancelled)
+    return job_action(('queued',), 'cleared', "status='cleared',cancel=1,message='Removed from queue'",
+                      start=lambda db, _: dict(cancelled_bulk=bulk_downloads.cancel(db)))
+
+
+def job_action(statuses, count_field, assignments=None, *, condition='', start=None, apply=None, **result):
+    """Commit each page independently. HTTP clients can continue from the last job ID."""
+    paged = request.args.get('batch') == '1'
+    body = request.get_json(silent=True) if paged else None
+    cursor = body.get('cursor') if isinstance(body, dict) else None
+    if cursor is None:
+        after = 0
+        with database() as db:
+            through = db.execute('SELECT COALESCE(MAX(id),0) FROM jobs').fetchone()[0]
+            if start:
+                result.update(start(db, through))
+                # Bulk requests already committing when the action began may have added jobs.
+                through = db.execute('SELECT COALESCE(MAX(id),0) FROM jobs').fetchone()[0]
+    else:
+        if not isinstance(cursor, dict):
+            raise ValueError('Invalid job batch cursor.')
+        after, through = cursor.get('after'), cursor.get('through')
+        if type(after) is not int or type(through) is not int or not 0 < after <= through < 2**63:
+            raise ValueError('Invalid job batch cursor.')
+
+    result.setdefault(count_field, 0)
+    if apply:
+        result['skipped'] = []
+    while True:
+        with database() as db:
+            # Each status gets its own index range, so MySQL can stop at LIMIT
+            # without sorting all queued or failed jobs on each page.
+            ids = sorted(row[0] for status in statuses for row in db.execute(
+                'SELECT id FROM jobs FORCE INDEX (jobs_status) WHERE status=? AND id>? AND id<=?'
+                + condition + ' ORDER BY id LIMIT ?', (status, after, through, JOB_ACTION_BATCH)
+            ))[:JOB_ACTION_BATCH]
+            if ids and apply:
+                count, skipped = apply(db, ids)
+                result['skipped'].extend(skipped)
+            elif ids:
+                marks = ','.join('?' for _ in ids)
+                states = ','.join('?' for _ in statuses)
+                count = db.execute(f'UPDATE jobs SET {assignments} WHERE id IN ({marks}) AND status IN ({states})'
+                                   + condition, (*ids, *statuses)).rowcount
+            else:
+                count = 0
+        result[count_field] += count
+        if count and apply:
+            WAKE.set()
+        more = len(ids) == JOB_ACTION_BATCH and ids[-1] < through
+        if paged:
+            return jsonify(**result, cursor=dict(after=ids[-1], through=through) if more else None)
+        if not more:
+            return jsonify(**result)
+        after = ids[-1]
 
 
 @app.post('/api/jobs/clear-completed')
@@ -1116,45 +1174,80 @@ def remove_selected_posts():
 @app.post('/api/jobs/<int:jid>/retry')
 def retry_failed(jid=None):
     wanted = 'stopped' if request.path.endswith(('/restart-stopped','/restart')) else 'error'
-    retried = 0
-    skipped = []
+    if jid is None:
+        return job_action((wanted,), 'retried', apply=lambda db, ids: retry_job_batch(db, ids, wanted))
     with database() as db:
-        db.execute('BEGIN IMMEDIATE')
-        rows = db.execute("""SELECT j.*,s.source_id FROM jobs j JOIN searches s ON s.id=j.search_id
-          WHERE j.status=? AND s.deleted_at IS NULL""" + (' AND j.id=?' if jid is not None else '') + ' ORDER BY j.id',
-          (wanted,jid) if jid is not None else (wanted,)).fetchall()
-        for job in rows:
-            client = get_source(db,job['source_id'])
-            reason = None
-            if not client.enabled:
-                reason = 'Enable this site before retrying.'
-            elif job['kind'] == 'crawl':
-                pending = db.execute("SELECT 1 FROM jobs WHERE search_id=? AND kind='crawl' AND status IN ('queued','running') LIMIT 1",(job['search_id'],)).fetchone()
-                if pending:
-                    reason = 'This search already has queued or running work.'
-            elif job['kind'] == 'download':
-                pending = db.execute("SELECT 1 FROM jobs WHERE kind='download' AND status IN ('queued','running') AND download_post_id=? LIMIT 1",
-                                     (job['download_post_id'],)).fetchone()
-                if pending:
-                    reason = 'This download is already queued or running.'
-            else:
-                reason = 'This task type cannot be retried.'
-            if reason:
-                skipped.append(dict(id=job['id'],reason=reason))
-                continue
-            # Keep the original destination, payload and search checkpoint.
-            payload = db.job_payload(job)
-            if job['kind']=='download':
-                parent = db.execute('SELECT c.tags,c.folder_name FROM searches s JOIN collections c ON c.id=s.collection_id WHERE s.id=?',(job['search_id'],)).fetchone()
-                payload['collection_name'] = shared_folder(db,parent)
-                payload['source_subdir'] = payload.get('source_subdir') or client.subdir or urlparse(client.url).hostname
-            db.execute("UPDATE jobs SET status='queued',cancel=0,message=? WHERE id=? AND status=?",
-                       ('Restart queued' if wanted=='stopped' else 'Retry queued: previous error: '+job['message'][:420],job['id'],wanted))
-            if job['kind']=='download': db.update_job_payload(job['id'],payload)
-            retried += 1
+        retried, skipped = retry_job_batch(db, [jid], wanted)
     if retried:
         WAKE.set()
     return jsonify(retried=retried,skipped=skipped)
+
+
+def retry_job_batch(db, ids, wanted):
+    marks = ','.join('?' for _ in ids)
+    # Read site profiles and resolve paths before taking the dispatcher lock.
+    searches = db.execute(f'''SELECT DISTINCT s.id,s.source_id,c.id AS collection_id,c.tags,c.folder_name
+      FROM jobs j JOIN searches s ON s.id=j.search_id JOIN collections c ON c.id=s.collection_id
+      WHERE j.id IN ({marks}) AND j.status=? AND s.deleted_at IS NULL''', (*ids, wanted)).fetchall()
+    if not searches:
+        return 0, []
+    clients = {source: get_source(db, source) for source in {search['source_id'] for search in searches}}
+    parents = {search['collection_id']: search for search in searches}
+    folders = {key: shared_folder(db, parent) for key, parent in parents.items()}
+    destinations = {search['id']: (folders[search['collection_id']], clients[search['source_id']].subdir
+                    or urlparse(clients[search['source_id']].url).hostname) for search in searches}
+
+    db.execute('BEGIN IMMEDIATE')
+    rows = db.execute(f'''SELECT j.id,j.kind,j.search_id,j.download_post_id,s.source_id,
+      (src.deleted_at IS NULL AND src.enabled=1) AS enabled,
+      CASE WHEN j.kind='crawl' THEN EXISTS(SELECT 1 FROM jobs q WHERE q.search_id=j.search_id
+        AND q.kind='crawl' AND q.status IN ('queued','running'))
+      ELSE EXISTS(SELECT 1 FROM jobs q WHERE q.download_post_id=j.download_post_id
+        AND q.kind='download' AND q.status IN ('queued','running')) END AS pending
+      FROM jobs j JOIN searches s ON s.id=j.search_id JOIN sources src ON src.id=s.source_id
+      WHERE j.id IN ({marks}) AND j.status=? AND s.deleted_at IS NULL
+      ORDER BY j.id FOR UPDATE OF j''', (*ids, wanted)).fetchall()
+    selected = set()
+    retried = []
+    downloads = {}
+    skipped = []
+    for job in rows:
+        jid = job['id']
+        if job['search_id'] not in destinations:
+            skipped.append(dict(id=jid, reason='The saved search changed. Retry this task again.'))
+        elif not job['enabled'] or not clients[job['source_id']].enabled:
+            skipped.append(dict(id=jid, reason='Enable this site before retrying.'))
+        else:
+            is_download = job['kind'] == 'download'
+            target = (job['kind'], job['download_post_id'] if is_download else job['search_id'])
+            if job['pending'] or target in selected:
+                reason = ('This download is already queued or running.' if is_download
+                          else 'This search already has queued or running work.')
+                skipped.append(dict(id=jid, reason=reason))
+                continue
+            selected.add(target)
+            retried.append(jid)
+            if is_download:
+                downloads[jid] = destinations[job['search_id']]
+
+    if not retried:
+        return 0, skipped
+    if downloads:
+        # Only the collection and fallback site subfolder are refreshed. The
+        # original destination, media reference and filename stay on the job.
+        cases = ' '.join('WHEN ? THEN ?' for _ in downloads)
+        download_marks = ','.join('?' for _ in downloads)
+        folder_args = [value for jid, (folder, _) in downloads.items() for value in (jid, folder)]
+        subdir_args = [value for jid, (_, subdir) in downloads.items() for value in (jid, subdir)]
+        db.execute(f'''UPDATE download_jobs SET collection_name=CASE job_id {cases} END,
+          source_subdir=COALESCE(NULLIF(source_subdir,''),CASE job_id {cases} END)
+          WHERE job_id IN ({download_marks})''', (*folder_args, *subdir_args, *downloads))
+    marks = ','.join('?' for _ in retried)
+    count = db.execute(f'''UPDATE jobs SET
+      message=CASE WHEN status='stopped' THEN 'Restart queued' ELSE CONCAT('Retry queued: previous error: ',LEFT(message,420)) END,
+      status='queued',cancel=0
+      WHERE id IN ({marks}) AND status=?''', (*retried, wanted)).rowcount
+    return count, skipped
 
 
 @app.post('/api/jobs/<int:jid>/clear-error')
@@ -1166,9 +1259,7 @@ def clear_error(jid):
 
 @app.post('/api/jobs/clear-errors')
 def clear_errors():
-    with database() as db:
-        count = db.execute("UPDATE jobs SET status='cleared' WHERE status IN ('error','stopped')").rowcount
-    return jsonify(cleared=count)
+    return job_action(('error', 'stopped'), 'cleared', "status='cleared'")
 
 
 def report_transfer_progress(jid, message):
@@ -1655,7 +1746,9 @@ def claim_job(kind):
                 AND running.kind=j.kind AND running.search_id=j.search_id)
               ORDER BY j.id LIMIT 1""", (kind,time.time())).fetchone()
         if job:
-            db.raw_execute("UPDATE jobs SET status='running',started_at=UTC_TIMESTAMP(6),finished_at=NULL,attempt_count=attempt_count+1 WHERE id=%s",(job['id'],))
+            if not db.raw_execute("""UPDATE jobs SET status='running',started_at=UTC_TIMESTAMP(6),finished_at=NULL,
+              attempt_count=attempt_count+1 WHERE id=%s AND status='queued' AND cancel=0""", (job['id'],)).rowcount:
+                return None
             db.raw_execute('INSERT INTO job_attempts(job_id,attempt_number,started_at) SELECT id,attempt_count,started_at FROM jobs WHERE id=%s',(job['id'],))
             if kind == 'download':
                 db.set_dispatch(job['search_id'],time.time())
