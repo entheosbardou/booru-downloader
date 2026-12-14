@@ -6,6 +6,7 @@ from adapters import BooruSource, ADAPTERS
 from library_groups import query_key
 from rate_groups import group
 import tag_index
+import bulk_downloads
 
 JOB_KINDS = ('download', 'crawl')
 ACTIVITY_PAGE_SIZE = 40
@@ -184,6 +185,8 @@ def register_state_routes(app, *, database, source_client, search_display_name,
             job['post_url'] = client.post_url(job['post_id']) if job['post_id'] else None
         revision = list(db.execute("SELECT (SELECT count(*) FROM file_locations WHERE status='present'), (SELECT max(downloaded_at) FROM file_locations WHERE status='present'), count(*), sum(CASE WHEN kind='download' AND status IN ('queued','running') THEN 1 ELSE 0 END) FROM jobs").fetchone())
         payload = dict(jobs=jobs, activity=dict(activity), download_revision=revision)
+        if getattr(db, 'is_mysql', False):
+            payload['bulk_downloads'] = bulk_downloads.activity(db)
         if paged:
             payload.update(activity_by_kind=by_kind, activity_pages=queues)
         return payload

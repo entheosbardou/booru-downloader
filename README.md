@@ -45,6 +45,16 @@ You can also look up a post with `--post-id 1306690`. The lookup prints every re
 
 The app listens on port 9190 by default. The container health check calls `/api/health`.
 
+### Bulk download migration
+
+**Download all saved** adds eligible posts directly to the active download queue as it finds them. It commits up to 1,000 posts at a time and can finish adding the whole collection while the download workers are still handling earlier jobs. Site limits and cooldowns continue to govern transfers.
+
+An existing database needs [bulk_downloads_migration.sql](bulk_downloads_migration.sql) before starting this version. It creates `bulk_download_requests` and `bulk_download_sources`, adds the nullable `jobs.bulk_download_source_id` foreign key and the `jobs_dispatch_head` worker index, and records `bulk_downloads_v1` in `schema_migrations`. Existing jobs keep their payloads and receive a `NULL` origin. There is no application data backfill. MySQL may rebuild `jobs` while adding its foreign key.
+
+Before an approved production migration, check the size of `jobs`, free space, and the expected backup size. Take a verified database backup, stop the existing worker-bearing stack, and apply the migration once. Confirm the tables, keys, and marker, then start one worker-bearing stack, check `/api/health`, and verify that a small bulk request returns `202` and progresses in Activity.
+
+To roll back the app, stop the new stack and restore the prior image on the same stack. The prior image can use the additive schema, including jobs already queued by bulk requests. If the schema also needs to be reverted, preserve the bulk tables if their history is needed, drop `jobs_bulk_download_source_fk`, remove the new indexes and column, drop `bulk_download_sources` and then `bulk_download_requests`, and remove the `bulk_downloads_v1` marker. Restore from the verified backup if the migration leaves unexpected schema or data changes.
+
 ## Deploy with a new empty database
 
 The included `schema.sql` is the table structure exported from the live MySQL database. It contains no application rows or credentials. It ends with the schema version marker required at app startup. It targets MySQL 8's `utf8mb4_0900_bin` collation.
@@ -88,3 +98,5 @@ The browser requests the saved library, site configuration, Activity, and storag
 - `static/api.js`, `static/browse.js`, and `static/media.js`: request transport, saved-result navigation, and preview scheduling.
 
 Run the isolated regression checks with `python -m unittest test_loading test_sankaku -v` and `node scripts/test_loading.js`. They use fixtures and do not need production credentials. `test_loading.py` injects its HTTP/JSON boundary and uses in-memory SQL fixtures for browsing; these checks do not replace Flask/MySQL integration or a deployed performance check. Keep `test_relational.py` restricted to a configured synthetic MySQL test environment.
+
+Run `python test_bulk_downloads.py` against a fresh, isolated MySQL database initialized from `schema.sql`, with `MYSQL_DATABASE=booru_bulk_test`, `DISABLE_WORKER=1`, and a writable `/downloads`. Add `--large` to verify that all 1.2 million synthetic posts enter the active queue without a download finishing.

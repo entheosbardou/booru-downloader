@@ -23,12 +23,15 @@ const activityPage = {download: 1, crawl: 1};
 
 function renderJobs() {
     const counts = state.activity || {};
-    $('clear-queue').disabled = !counts.queued;
+    const bulk = state.bulk_downloads || [];
+    const bulkQueueing = bulk.some(request => request.status === 'queueing');
+    $('clear-queue').disabled = !(counts.queued || bulkQueueing);
     $('clear-completed').disabled = !counts.done;
     $('clear-errors').disabled = !(counts.error || counts.stopped);
     $('retry-failed').disabled = !counts.error;
     $('restart-stopped').disabled = !counts.stopped;
-    $('stop-downloads').disabled = !(state.activity_by_kind.download.running || state.activity_by_kind.download.queued);
+    $('stop-downloads').disabled = !(state.activity_by_kind.download.running || state.activity_by_kind.download.queued || bulkQueueing);
+    renderBulkDownloads(bulk);
 
     for (const kind of activityKinds) {
         const paging = state.activity_pages[kind];
@@ -40,6 +43,40 @@ function renderJobs() {
         renderActivitySummary(kind, state.activity_by_kind[kind]);
         renderJobList(kind, state.jobs.filter(job => job.kind === kind));
     }
+}
+
+function renderBulkDownloads(requests) {
+    const root = $('bulk-downloads');
+    $('bulk-downloads-section').classList.toggle('hidden', !requests.length);
+    const signature = JSON.stringify(requests);
+    if (root.dataset.signature === signature) return;
+    const scroll = root.scrollTop;
+    const focused = root.contains(document.activeElement) ? document.activeElement.dataset.requestId : null;
+    root.replaceChildren();
+    root.dataset.signature = signature;
+    for (const request of requests) {
+        const row = el('div', undefined, 'job');
+        const details = el('div', undefined, 'details');
+        const status = {queueing: 'Queueing', done: 'Queueing finished', cancelled: 'Queueing cancelled'};
+        const counts = [
+            `${request.scanned.toLocaleString()} scanned`, `${request.enqueued.toLocaleString()} queued`,
+            `${request.already_saved.toLocaleString()} already saved`, `${request.already_queued.toLocaleString()} already queued`,
+        ];
+        if (request.errors) counts.push(`${request.errors.toLocaleString()} missing original media`);
+        if (request.unavailable_sources) counts.push(`${request.unavailable_sources.toLocaleString()} unavailable sites`);
+        details.append(el('strong', request.label || 'Saved posts'), el('small', status[request.status]), el('small', counts.join(' · ')));
+        row.append(details);
+        if (request.status === 'queueing') {
+            const cancel = el('button', 'Cancel queueing');
+            cancel.dataset.requestId = String(request.id);
+            cancel.onclick = () => action(() => api(`/bulk-downloads/${request.id}/cancel`, {}),
+                result => result.cancelled ? 'Bulk queueing cancelled. Downloads already queued will continue.' : 'Bulk queueing has already ended.');
+            row.append(cancel);
+        }
+        root.append(row);
+    }
+    if (focused) root.querySelector(`button[data-request-id="${focused}"]`)?.focus({preventScroll:true});
+    root.scrollTop = scroll;
 }
 
 function renderActivitySummary(kind, counts) {
@@ -239,7 +276,7 @@ $('retry-failed').onclick=async()=>{$('retry-failed').disabled=true;await action
 $('restart-stopped').onclick=()=>action(()=>api('/jobs/restart-stopped',{}),retryMessage);
 $('clear-errors').onclick=()=>action(()=>api('/jobs/clear-errors',{}),r=>`${r.cleared} failed or stopped tasks cleared from activity.`);
 $('clear-completed').onclick=()=>action(()=>api('/jobs/clear-completed',{}),r=>`${r.cleared} completed tasks cleared from activity.`);
-$('clear-queue').onclick=()=>action(()=>api('/jobs/clear-queue',{}),r=>`${r.cleared} pending tasks removed. The current task will finish.`);
+$('clear-queue').onclick=()=>action(()=>api('/jobs/clear-queue',{}),r=>`${r.cleared} pending tasks removed.${r.cancelled_bulk?` ${r.cancelled_bulk} bulk requests cancelled.`:''} Running tasks will finish.`);
 $('stop-downloads').onclick=()=>action(()=>api('/jobs/stop-downloads',{}),'Download stop requested.');
 try{$('previews').checked=localStorage.getItem('show-previews')!=='false'}catch{$('previews').checked=true}
 $('previews').onchange=()=>{try{localStorage.setItem('show-previews',String($('previews').checked))}catch{}renderPosts()};
@@ -251,7 +288,16 @@ $('download-filter').onchange=()=>{
   loadPosts().catch(e=>toast(e.message,true));
 };
 $('previous').onclick=()=>{page=Math.max(1,page-1);loadPosts({scrollTop:true}).catch(e=>toast(e.message,true))};$('next').onclick=()=>{page=totalKnown?Math.min(totalPages,page+1):page+1;loadPosts({scrollTop:true}).catch(e=>toast(e.message,true))};
-async function queueDownloads(ids){const result=await action(()=>api(`${activePath()}/download`,ids===undefined?{}:{ids}),r=>`${r.queued} downloads queued; ${r.linked||0} already saved posts linked.`);if(result)await refreshVisiblePostStatus().catch(e=>toast(e.message,true))}
+async function queueDownloads(ids) {
+    const result = await action(() => api(`${activePath()}/download`, ids === undefined ? {} : {ids}), response => {
+        if (response.bulk_download_id) {
+            return response.reused ? 'This collection is already queueing. See Activity.' : 'Bulk download request accepted. See Activity for progress.';
+        }
+        return `${response.queued} downloads queued; ${response.linked || 0} already saved posts linked.`;
+    });
+    if (result?.bulk_download_id) $('activity-details').open = true;
+    if (result && ids !== undefined) await refreshVisiblePostStatus().catch(error => toast(error.message, true));
+}
 async function deleteSearch(id){const result=await action(()=>api(`${activePath(id)}/delete`,{}));if(!result)return;toast('Database purge started. Posts and file records still used by other searches are kept. Downloaded files on disk are kept.');}
 try{$('activity-details').open=localStorage.getItem('activity-expanded')==='true'}catch{}
 $('activity-details').ontoggle=()=>{try{localStorage.setItem('activity-expanded',String($('activity-details').open))}catch{}};

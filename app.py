@@ -30,6 +30,7 @@ from rate_groups import group_sources, group
 import tag_index
 import purge_search
 import download_counts
+import bulk_downloads
 from search_sites import prepare_sites
 from relational import post_value, save_sankaku_session
 from library_groups import query_key, register_collection, shared_folder, migrate_library_groups
@@ -640,6 +641,7 @@ def delete_search(sid=None, gid=None):
             db.execute('UPDATE collections SET deleted_at=? WHERE id=?', (stamp,gid))
         for row in rows:
             db.execute('UPDATE searches SET deleted_at=? WHERE id=?', (stamp,row['id']))
+            bulk_downloads.remove_search(db, row['id'])
             db.execute("UPDATE jobs SET cancel=1,status=CASE WHEN status='queued' THEN 'stopped' ELSE status END WHERE search_id=? AND status IN ('queued','running')", (row['id'],))
     purge_search.request(PURGE_DIR, search_ids)
     return jsonify(ok=True, purging=True)
@@ -803,14 +805,18 @@ def export(fmt, sid=None, gid=None):
 @app.post('/api/searches/<int:sid>/download')
 def queue_downloads(sid=None, gid=None):
     body = request.get_json()
+    if not isinstance(body, dict):
+        raise ValueError('Send download options as an object.')
+    ids = body.get('ids')
+    if ids is None:
+        return submit_bulk_download(sid, gid)
+    if not isinstance(ids,list) or len(ids)>1000 or any(type(i) is not int for i in ids):
+        raise ValueError('Select up to 1,000 posts per request.')
+    chosen = set(ids)
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
         searches = scoped_searches(db,sid,gid)
         folder = destination(read_setting(db,'default_path'),create=True)
-        ids = body.get('ids')
-        if ids is not None and (not isinstance(ids,list) or len(ids)>1000 or any(type(i) is not int for i in ids)):
-            raise ValueError('Select up to 1,000 posts per request.')
-        chosen = set(ids) if ids is not None else None
         jobs=[]
         linked=0
         seen=set()
@@ -819,13 +825,10 @@ def queue_downloads(sid=None, gid=None):
             if not client.enabled:
                 continue
             parent = db.execute('SELECT tags,folder_name FROM collections WHERE id=?',(search['collection_id'],)).fetchone()
-            params=[search['id']]
-            selection=''
-            if chosen is not None:
-                if not chosen:
-                    continue
-                selection=' AND m.post_id IN ('+','.join('?' for _ in chosen)+')'
-                params.extend(chosen)
+            if not chosen:
+                continue
+            params=[search['id'], *chosen]
+            selection=' AND m.post_id IN ('+','.join('?' for _ in chosen)+')'
             available=db.execute("""SELECT m.post_id,
               EXISTS(SELECT 1 FROM downloads d WHERE d.post_id=m.post_id) AS saved,
               EXISTS(SELECT 1 FROM jobs j WHERE j.kind='download' AND j.status IN ('queued','running')
@@ -844,6 +847,32 @@ def queue_downloads(sid=None, gid=None):
     return jsonify(queued=len(jobs),linked=linked)
 
 
+def submit_bulk_download(sid, gid):
+    with database() as db:
+        configured_folder = read_setting(db, 'default_path')
+    folder = str(destination(configured_folder, create=True))
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        searches = scoped_searches(db, sid, gid)
+        collection_id = searches[0]['collection_id']
+        parent = db.execute('SELECT * FROM collections WHERE id=? AND deleted_at IS NULL', (collection_id,)).fetchone()
+        if not parent:
+            abort(404)
+        request_id, reused = bulk_downloads.submit(
+            db, collection_id, sid, search_display_name(parent if gid is not None else searches[0]),
+            folder, shared_folder(db, parent), searches,
+        )
+    bulk_downloads.WAKE.set()
+    return jsonify(bulk_download_id=request_id, reused=reused), 202
+
+
+@app.post('/api/bulk-downloads/<int:request_id>/cancel')
+def cancel_bulk_download(request_id):
+    with database() as db:
+        cancelled = bool(bulk_downloads.cancel(db, request_id))
+    return jsonify(cancelled=cancelled)
+
+
 @app.post('/api/jobs/<int:jid>/stop')
 def stop(jid):
     with database() as db:
@@ -854,6 +883,7 @@ def stop(jid):
 @app.post('/api/jobs/stop-downloads')
 def stop_downloads():
     with database() as db:
+        bulk_downloads.cancel(db)
         db.execute("UPDATE jobs SET cancel=1,status=CASE WHEN status='queued' THEN 'stopped' ELSE status END WHERE kind='download' AND status IN ('queued','running')")
     return jsonify(ok=True)
 
@@ -861,8 +891,9 @@ def stop_downloads():
 @app.post('/api/jobs/clear-queue')
 def clear_queue():
     with database() as db:
+        cancelled = bulk_downloads.cancel(db)
         count = db.execute("UPDATE jobs SET status='cleared',cancel=1,message='Removed from queue' WHERE status='queued'").rowcount
-    return jsonify(cleared=count)
+    return jsonify(cleared=count,cancelled_bulk=cancelled)
 
 
 @app.post('/api/jobs/clear-completed')
@@ -1102,8 +1133,8 @@ def retry_failed(jid=None):
                 if pending:
                     reason = 'This search already has queued or running work.'
             elif job['kind'] == 'download':
-                pending = db.execute("SELECT 1 FROM jobs WHERE search_id=? AND kind='download' AND status IN ('queued','running') AND download_post_id=? LIMIT 1",
-                                     (job['search_id'],job['download_post_id'])).fetchone()
+                pending = db.execute("SELECT 1 FROM jobs WHERE kind='download' AND status IN ('queued','running') AND download_post_id=? LIMIT 1",
+                                     (job['download_post_id'],)).fetchone()
                 if pending:
                     reason = 'This download is already queued or running.'
             else:
@@ -1609,7 +1640,7 @@ def claim_job(kind):
                 WHERE running.kind='download' AND running.status='running' GROUP BY rs.source_id)
               SELECT j.* FROM searches s JOIN sources src ON src.id=s.source_id AND src.deleted_at IS NULL LEFT JOIN active a ON a.source_id=s.source_id
               LEFT JOIN download_dispatch d ON d.source_id=s.source_id JOIN jobs j ON j.id=(
-                SELECT q.id FROM jobs q WHERE q.search_id=s.id AND q.kind='download'
+                SELECT q.id FROM jobs q FORCE INDEX (jobs_dispatch_head) WHERE q.search_id=s.id AND q.kind='download'
                 AND q.status='queued' AND q.cancel=0 AND q.available_at<=UTC_TIMESTAMP(6) ORDER BY q.priority DESC,q.id LIMIT 1)
               WHERE COALESCE(a.count,0)<?
               AND NOT EXISTS(SELECT 1 FROM download_backoff b WHERE b.source_id=s.source_id AND b.until>?)
@@ -1736,6 +1767,7 @@ if os.environ.get('DISABLE_WORKER') != '1':
     threading.Thread(target=tag_index.run,args=(database,app.logger),name='saved-tag-index',daemon=True).start()
     threading.Thread(target=download_counts.run,args=(database,app.logger),name='download-counts',daemon=True).start()
     threading.Thread(target=download_checks.run, name='download-checks', daemon=True).start()
+    threading.Thread(target=bulk_downloads.run,args=(database,app.logger,WAKE),name='bulk-downloads',daemon=True).start()
     for kind, count in [('crawl', SEARCH_WORKERS), ('download', DOWNLOAD_WORKERS)]:
         for index in range(count):
             threading.Thread(target=worker, args=(kind,), name=f'{kind}-worker-{index+1}', daemon=True).start()

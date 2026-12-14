@@ -37,16 +37,19 @@ function testScriptsInitializeInPageOrder(){
 }
 async function testActivityUsesFullCountsAndSeparatePages(){
  const nodes=new Map(), requests=[], lists={};
+ const element=()=>({value:'',options:[],dataset:{},children:[],classList:{toggle(){}},
+  contains(){return false},append(...items){this.children.push(...items)},replaceChildren(){this.children=[]}});
  const node=id=>{
-  if(!nodes.has(id))nodes.set(id,{value:'',options:[],classList:{toggle(){}}});
+  if(!nodes.has(id))nodes.set(id,element());
   return nodes.get(id);
  };
- const rt=runtime({document:{getElementById:node},fetch:()=>new Promise(()=>{})});
+ const rt=runtime({document:{getElementById:node,createElement:element},fetch:()=>new Promise(()=>{})});
  for(const [,name] of source('index.html').matchAll(/<script src="\/static\/([^"]+)"><\/script>/g))rt.run(source(name));
  const payload=page=>({
   activity:{queued:250001,running:10,done:26,error:1},
   activity_by_kind:{download:{queued:250000,running:10,done:25},crawl:{queued:1,done:1,error:1}},
   activity_pages:{download:{page,total_pages:6251},crawl:{page:1,total_pages:1}},
+  bulk_downloads:[{id:7,label:'Large collection',status:'queueing',scanned:1200000,enqueued:1000000,already_saved:200000,already_queued:0,errors:0,unavailable_sources:0}],
   jobs:[{id:page,kind:'download'},{id:5,kind:'crawl'}]
  });
  Object.assign(rt.context,{lists,loadActivityFixture:async path=>{
@@ -59,6 +62,10 @@ async function testActivityUsesFullCountsAndSeparatePages(){
  assert.equal(node('download-activity-progress').max,250035);
  assert.equal(node('crawl-activity-progress').value,2);
  assert.equal(node('crawl-queue-next').disabled,true);
+ const bulkRow=node('bulk-downloads').children[0];
+ assert.equal(bulkRow.children[0].children[0].textContent,'Large collection');
+ assert.match(bulkRow.children[0].children[2].textContent,/1,200,000 scanned/);
+ assert.equal(bulkRow.children[1].textContent,'Cancel queueing');
  assert.deepEqual(lists.download.map(job=>job.id),[1]);
  assert.deepEqual(lists.crawl.map(job=>job.id),[5]);
  node('download-queue-next').onclick();

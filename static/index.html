@@ -56,7 +56,7 @@
       <button id="retry-failed" title="Retry failed crawls and downloads from saved progress" disabled>Retry failed</button>
       <button id="clear-errors" title="Clear failed and stopped tasks from activity" disabled>Clear errors</button>
       <button id="clear-completed" title="Clear successful tasks from activity" disabled>Clear completed</button>
-      <button id="clear-queue" title="Remove queued crawls and downloads" disabled>Clear queue</button>
+      <button id="clear-queue" title="Remove queued tasks and cancel pending bulk download requests" disabled>Clear queue</button>
     </div>
     <h3>Failures <span id="failure-total" class="muted"></span></h3>
     <div class="tools">
@@ -66,6 +66,10 @@
     <div id="failure-list" class="activity-list" tabindex="0" aria-label="Failure list"></div>
     <div class="tools">
       <button id="failures-previous" disabled>Newer failures</button><span id="failures-page" class="muted"></span><button id="failures-next" disabled>Older failures</button>
+    </div>
+    <div id="bulk-downloads-section" class="hidden">
+      <h3>Bulk download requests</h3>
+      <div id="bulk-downloads" class="activity-list" role="region" aria-label="Bulk download requests" tabindex="0"></div>
     </div>
     <div class="activity-columns">
       <section aria-labelledby="download-jobs-heading">
