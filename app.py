@@ -31,6 +31,7 @@ import tag_index
 import purge_search
 import download_counts
 import bulk_downloads
+import download_dispatch
 from search_sites import prepare_sites
 from relational import post_value, save_sankaku_session
 from library_groups import query_key, register_collection, shared_folder, migrate_library_groups
@@ -1719,26 +1720,15 @@ def transfer_file(job, payload, post, client, target, algorithm, expected, delay
 
 
 def claim_job(kind):
+    if kind == 'download':
+        with database() as db:
+            candidates = download_dispatch.candidates(db, DOWNLOAD_WORKERS, DOWNLOADS_PER_SITE)
+        if not candidates:
+            return None
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
         if kind == 'download':
-            if db.execute("SELECT count(*) FROM jobs WHERE kind='download' AND status='running'").fetchone()[0] >= DOWNLOAD_WORKERS:
-                return None
-            # Probe the oldest pending item per search, rather than scanning a large
-            # queue belonging to a site that already has an active transfer.
-            job = db.execute("""WITH active AS (
-                SELECT rs.source_id,count(*) AS count FROM jobs running JOIN searches rs ON rs.id=running.search_id
-                WHERE running.kind='download' AND running.status='running' GROUP BY rs.source_id)
-              SELECT j.* FROM searches s JOIN sources src ON src.id=s.source_id AND src.deleted_at IS NULL LEFT JOIN active a ON a.source_id=s.source_id
-              LEFT JOIN download_dispatch d ON d.source_id=s.source_id JOIN jobs j ON j.id=(
-                SELECT q.id FROM jobs q FORCE INDEX (jobs_dispatch_head) WHERE q.search_id=s.id AND q.kind='download'
-                AND q.status='queued' AND q.cancel=0 AND q.available_at<=UTC_TIMESTAMP(6) ORDER BY q.priority DESC,q.id LIMIT 1)
-              WHERE COALESCE(a.count,0)<?
-              AND NOT EXISTS(SELECT 1 FROM download_backoff b WHERE b.source_id=s.source_id AND b.until>?)
-              AND NOT EXISTS(SELECT 1 FROM jobs same WHERE same.kind='download' AND same.status='running'
-                AND same.download_post_id=j.download_post_id)
-              ORDER BY COALESCE(a.count,0),COALESCE(d.last_started,0),j.id LIMIT 1""",
-              (DOWNLOADS_PER_SITE,time.time())).fetchone()
+            job = download_dispatch.winner(db, candidates, DOWNLOAD_WORKERS, DOWNLOADS_PER_SITE)
         else:
             job = db.execute("""SELECT j.* FROM jobs j JOIN searches s ON s.id=j.search_id JOIN sources src ON src.id=s.source_id AND src.deleted_at IS NULL WHERE j.status='queued' AND j.cancel=0 AND j.available_at<=UTC_TIMESTAMP(6) AND j.kind=?
               AND NOT EXISTS(SELECT 1 FROM download_backoff b WHERE b.source_id=s.source_id AND b.until>?)
