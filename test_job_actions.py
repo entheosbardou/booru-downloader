@@ -74,6 +74,21 @@ def check(app):
     assert call(client, '/api/jobs/1/retry', {})['retried'] == 1
     with app.database() as db:
         assert db.raw_execute('SELECT message FROM jobs WHERE id=1').fetchone()[0] == 'Retry queued: previous error: fixture error'
+        db.raw_execute("UPDATE jobs SET status='done' WHERE status='cleared' AND (kind='download' OR id=%s)", (crawl,))
+    first = batch('clear-completed')
+    assert first['cleared'] == 1000
+    with app.database() as db:
+        assert db.raw_execute("SELECT COUNT(*) FROM jobs WHERE status='done'").fetchone()[0] == 1006
+        db.raw_execute("UPDATE jobs SET status='error' WHERE id=1")
+        new_done = db.create_job('crawl', search, {'batches': 1}, 1)
+        db.raw_execute("UPDATE jobs SET status='done' WHERE id=%s", (new_done,))
+    second = batch('clear-completed', first['cursor'])
+    third = batch('clear-completed', second['cursor'])
+    assert (second['cleared'], third['cleared'], third['cursor']) == (1000, 6, None)
+    with app.database() as db:
+        rows = dict(db.raw_execute('SELECT id,status FROM jobs WHERE id IN (%s,%s,%s,%s)', (1, crawl, later, new_done)).fetchall())
+        assert rows == {1:'error', crawl:'cleared', later:'queued', new_done:'done'}, rows
+    assert call(client, '/api/jobs/clear-completed', {}) == {'cleared': 1}
 
 
 if __name__ == '__main__':
@@ -82,4 +97,4 @@ if __name__ == '__main__':
     import app
 
     check(app)
-    print('PASS: clear queue, stop downloads, restart stopped and clear errors commit in bounded batches')
+    print('PASS: clear queue, stop downloads, restart stopped, clear errors and clear completed commit in bounded batches')

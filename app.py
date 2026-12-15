@@ -957,9 +957,7 @@ def job_action(statuses, count_field, assignments=None, *, condition='', start=N
 
 @app.post('/api/jobs/clear-completed')
 def clear_completed():
-    with database() as db:
-        count = db.execute("UPDATE jobs SET status='cleared' WHERE status='done'").rowcount
-    return jsonify(cleared=count)
+    return job_action(('done',), 'cleared', "status='cleared'")
 
 
 @app.get('/api/jobs/failures')

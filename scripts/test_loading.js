@@ -90,10 +90,12 @@ async function testActivityUsesFullCountsAndSeparatePages(){
 
  const batches=[], notices=[];
  const cursor={after:1000,through:1007};
+ let queueAction='clear-queue';
  Object.assign(rt.context,{loadJobBatch:async(path,body)=>{
   if (path.startsWith('/activity')) return payload(2);
-  assert.equal(path,'/jobs/clear-queue?batch=1');
+  assert.equal(path,`/jobs/${queueAction}?batch=1`);
   assert.equal(node('stop-downloads').disabled,true);
+  assert.equal(node('clear-completed').disabled,true);
   batches.push(body.cursor);
   return body.cursor ? {cleared:7,cursor:null} : {cleared:1000,cancelled_bulk:1,cursor};
  },recordNotice:message=>notices.push(message)});
@@ -101,6 +103,11 @@ async function testActivityUsesFullCountsAndSeparatePages(){
  await node('clear-queue').onclick();
  assert.deepEqual(batches,[null,cursor]);
  assert.match(notices[0],/1007 pending tasks removed.*1 bulk requests cancelled/);
+ queueAction='clear-completed';
+ batches.length=0;
+ await node('clear-completed').onclick();
+ assert.deepEqual(batches,[null,cursor]);
+ assert.equal(notices[1],'1007 completed tasks cleared from activity.');
 }
 const image=()=>({isConnected:true,src:'',addEventListener(){}});
 const busy=()=>({ok:false,status:503,headers:{get:name=>name==='X-Preview-Busy'?'1':'60'},body:{cancel:async()=>{}}});
