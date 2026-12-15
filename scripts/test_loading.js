@@ -46,6 +46,7 @@ async function testActivityUsesFullCountsAndSeparatePages(){
  const rt=runtime({document:{getElementById:node,createElement:element},fetch:()=>new Promise(()=>{})});
  for(const [,name] of source('index.html').matchAll(/<script src="\/static\/([^"]+)"><\/script>/g))rt.run(source(name));
  const payload=page=>({
+  activity_counted_at:1,
   activity:{queued:250001,running:10,done:26,error:1},
   activity_by_kind:{download:{queued:250000,running:10,done:25},crawl:{queued:1,done:1,error:1}},
   activity_pages:{download:{page,total_pages:6251},crawl:{page:1,total_pages:1}},
@@ -54,10 +55,12 @@ async function testActivityUsesFullCountsAndSeparatePages(){
  });
  Object.assign(rt.context,{lists,loadActivityFixture:async path=>{
   requests.push(path);
-  return payload(path.includes('download_page=2')?2:1);
+  const {activity,activity_by_kind,activity_counted_at,bulk_downloads,activity_pages,jobs}=payload(path.includes('download_page=2')?2:1);
+  if(path==='/activity/summary')return {activity,activity_by_kind,activity_counted_at,bulk_downloads};
+  return {activity_pages,jobs};
  }});
  rt.run(`renderJobList=(kind,jobs)=>{lists[kind]=jobs};refreshFailures=async()=>{};
-   activityRequest=null;api=loadActivityFixture`);
+   activityRequest=null;activitySummaryPending=null;api=loadActivityFixture`);
  await rt.run('refreshActivity()');
  assert.equal(node('download-activity-progress').max,250035);
  assert.equal(node('crawl-activity-progress').value,2);
@@ -73,6 +76,17 @@ async function testActivityUsesFullCountsAndSeparatePages(){
  assert.match(requests.at(-1),/download_page=2&crawl_page=1$/);
  assert.deepEqual(lists.download.map(job=>job.id),[2]);
  assert.equal(node('download-queue-previous').disabled,false);
+
+ const goodSummary=node('download-activity-summary').textContent;
+ Object.assign(rt.context,{failedRecordsFixture:async path=>{
+  if(path.startsWith('/activity?'))throw Error('job page timed out');
+  const {activity,activity_by_kind,activity_counted_at,bulk_downloads}=payload(2);
+  return {activity,activity_by_kind,activity_counted_at,bulk_downloads};
+ }});
+ rt.run('api=failedRecordsFixture');
+ await rt.run('refreshActivity()');
+ assert.equal(node('download-activity-summary').textContent,goodSummary);
+ assert.equal(node('activity-status').textContent,'');
 
  const batches=[], notices=[];
  const cursor={after:1000,through:1007};

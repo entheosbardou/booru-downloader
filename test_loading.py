@@ -36,7 +36,7 @@ def route_module(name):
 
 
 class Registrar:
-    def __init__(self): self.routes={}
+    def __init__(self): self.routes={}; self.logger=Mock()
     def get(self,path): return self.register('GET',path)
     def post(self,path): return self.register('POST',path)
     def register(self,method,path):
@@ -186,6 +186,30 @@ class CatalogTests(unittest.TestCase):
 
 
 class LibraryTests(unittest.TestCase):
+    def test_activity_summary_shares_one_count_and_keeps_the_last_good_result(self):
+        module=route_module('state_api');app=Registrar();db=Mock(is_mysql=False)
+        db.execute.return_value=[dict(kind='download',status='queued',count=1_200_000)]
+        @contextmanager
+        def database():yield db
+        module.register_state_routes(app,database=database,source_client=Mock(),
+            search_display_name=Mock(),read_setting=Mock(),root=Mock(),
+            progress_guard=threading.Lock(),transfer_progress={})
+        summary=app.routes['GET','/api/activity/summary']
+        with patch.object(module,'Thread') as thread, patch.object(module,'monotonic',return_value=100) as clock:
+            self.assertNotIn('activity',summary())
+            self.assertNotIn('activity',summary())
+            thread.assert_called_once()
+            db.execute.assert_not_called()
+            thread.call_args.kwargs['target']()
+            value=summary()
+            self.assertEqual(value['activity_by_kind']['download']['queued'],1_200_000)
+            db.execute.assert_called_once()
+            clock.return_value=111
+            db.execute.side_effect=RuntimeError('fixture timeout')
+            self.assertEqual(summary(),value)
+            thread.call_args.kwargs['target']()
+            self.assertEqual(summary(),dict(value,activity_counts_failed=True))
+
     def test_library_does_not_read_credentials_storage_or_activity(self):
         module=route_module('state_api'); app=Registrar();db=Mock()
         db.execute.side_effect=[

@@ -23,7 +23,7 @@ const activityPage = {download: 1, crawl: 1};
 const queueActionButtons = ['clear-queue', 'stop-downloads', 'restart-stopped', 'clear-errors', 'retry-failed'];
 let queueActionRunning = false;
 
-function renderJobs() {
+function renderActivityTotals() {
     const counts = state.activity || {};
     const bulk = state.bulk_downloads || [];
     const bulkQueueing = bulk.some(request => request.status === 'queueing');
@@ -32,10 +32,16 @@ function renderJobs() {
     $('clear-errors').disabled = !(counts.error || counts.stopped);
     $('retry-failed').disabled = !counts.error;
     $('restart-stopped').disabled = !counts.stopped;
-    $('stop-downloads').disabled = !(state.activity_by_kind.download.running || state.activity_by_kind.download.queued || bulkQueueing);
+    const downloads = state.activity_by_kind?.download;
+    $('stop-downloads').disabled = !(downloads?.running || downloads?.queued || bulkQueueing);
     if (queueActionRunning) for (const id of queueActionButtons) $(id).disabled = true;
     renderBulkDownloads(bulk);
+    if (state.activity_by_kind) {
+        for (const kind of activityKinds) renderActivitySummary(kind, state.activity_by_kind[kind]);
+    }
+}
 
+function renderJobs() {
     for (const kind of activityKinds) {
         const paging = state.activity_pages[kind];
         activityPage[kind] = paging.page;
@@ -43,7 +49,6 @@ function renderJobs() {
         $(kind + '-queue-previous').disabled = paging.page <= 1;
         $(kind + '-queue-next').disabled = paging.page >= paging.total_pages;
         $(kind + '-queue-nav').classList.toggle('hidden', paging.total_pages <= 1);
-        renderActivitySummary(kind, state.activity_by_kind[kind]);
         renderJobList(kind, state.jobs.filter(job => job.kind === kind));
     }
 }
@@ -292,7 +297,7 @@ async function runQueueAction(id, message) {
     } finally {
         button.textContent = label;
         queueActionRunning = false;
-        if (state.activity_by_kind) renderJobs();
+        renderActivityTotals();
         refreshActivity();
     }
 }
@@ -336,7 +341,7 @@ async function queueDownloads(ids) {
 }
 async function deleteSearch(id){const result=await action(()=>api(`${activePath(id)}/delete`,{}));if(!result)return;toast('Database purge started. Posts and file records still used by other searches are kept. Downloaded files on disk are kept.');}
 try{$('activity-details').open=localStorage.getItem('activity-expanded')==='true'}catch{}
-$('activity-details').ontoggle=()=>{try{localStorage.setItem('activity-expanded',String($('activity-details').open))}catch{}};
+$('activity-details').ontoggle=()=>{const open=$('activity-details').open;try{localStorage.setItem('activity-expanded',String(open))}catch{}if(open)refreshActivity()};
 try{const stored=Number(localStorage.getItem('results-per-page'));if(Number.isInteger(stored)&&stored>=1&&stored<=500)perPage=stored}catch{}
 try{const stored=localStorage.getItem('results-sort');if([...$('result-sort').options].some(o=>o.value===stored))resultSort=stored}catch{}
 $('result-sort').value=resultSort;
@@ -428,9 +433,30 @@ $('failure-kind').onchange=()=>{failurePage=1;$('failure-list').scrollTop=0;refr
 $('failures-previous').onclick=()=>{failurePage=Math.max(1,failurePage-1);$('failure-list').scrollTop=0;refreshFailures(true).catch(e=>toast(e.message,true))};
 $('failures-next').onclick=()=>{failurePage=Math.min(failurePages,failurePage+1);$('failure-list').scrollTop=0;refreshFailures(true).catch(e=>toast(e.message,true))};
 async function pollState(){await refresh();setTimeout(pollState,3500)}
+let activitySummaryPending;
+function refreshActivitySummary() {
+    if (activitySummaryPending) return activitySummaryPending;
+    activitySummaryPending = (async () => {
+        const status = $('activity-status');
+        try {
+            Object.assign(state, await api('/activity/summary'));
+            renderActivityTotals();
+            if (state.activity_counts_failed) {
+                status.textContent = state.activity_counted_at ? 'Showing previous totals. Retrying…' : 'Activity totals unavailable. Retrying…';
+            } else {
+                status.textContent = state.activity_counted_at ? '' : 'Counting activity…';
+            }
+            if (state.activity_by_kind && $('activity-details').open) refreshFailures().catch(() => {$('failure-total').textContent='(unavailable)'});
+        } catch (error) {
+            status.textContent = state.activity_counted_at ? 'Showing previous totals. Retrying…' : 'Activity update failed. Retrying…';
+        }
+    })().finally(() => { activitySummaryPending = null; });
+    return activitySummaryPending;
+}
+
 let activityRequest;
-async function refreshActivity(){
- const path=`/activity?paged=1&download_page=${activityPage.download}&crawl_page=${activityPage.crawl}`;
+async function refreshActivityRecords(){
+ const path=`/activity?records=1&download_page=${activityPage.download}&crawl_page=${activityPage.crawl}`;
  if(activityRequest?.path===path)return activityRequest.pending;
  activityRequest?.controller.abort();
  const request={path,controller:new AbortController()};
@@ -439,19 +465,20 @@ async function refreshActivity(){
   try{
    const data=await api(path,undefined,{signal:request.controller.signal});
    if(activityRequest!==request)return;
-   const previousRevision=JSON.stringify(state.download_revision);
-   Object.assign(state,data);
-   renderJobs();
-   $('activity-status').textContent='';
-   refreshFailures().catch(()=>{$('failure-total').textContent='(unavailable)'});
-   if(!pageLoading&&previousRevision!==JSON.stringify(state.download_revision))refreshVisiblePostStatus().catch(error=>toast(error.message,true));
+   if(data.activity_pages){Object.assign(state,data);renderJobs()}
   }catch(error){
-   if(activityRequest===request)$('activity-status').textContent='Activity update failed. Retrying…';
+   if(activityRequest===request&&!state.activity_pages){
+    for(const kind of activityKinds)$(kind+'-jobs').textContent='Job list unavailable. Retrying…';
+   }
   }finally{
    if(activityRequest===request)activityRequest=null;
   }
  })();
  return request.pending;
+}
+
+function refreshActivity() {
+    return Promise.all([refreshActivitySummary(), refreshActivityRecords()]);
 }
 
 for(const kind of activityKinds){
@@ -460,13 +487,20 @@ for(const kind of activityKinds){
    const paging=state.activity_pages[kind];
    activityPage[kind]=Math.min(paging.total_pages,Math.max(1,activityPage[kind]+step));
    $(kind+'-jobs').scrollTop=0;
-   refreshActivity();
+   refreshActivityRecords();
   };
  }
 }
 
+let visibleActivityPending;
+let visibleActivityAt = 0;
 async function pollActivity(){
- await refreshActivity();
+ if(!pageLoading&&current.length&&!visibleActivityPending&&Date.now()>=visibleActivityAt){
+  visibleActivityAt=Date.now()+10000;
+  visibleActivityPending=refreshVisiblePostStatus().catch(()=>{}).finally(()=>{visibleActivityPending=null});
+ }
+ if($('activity-details').open)refreshActivityRecords();
+ await refreshActivitySummary();
  setTimeout(pollActivity,3500);
 }
 let sitesPending=null;

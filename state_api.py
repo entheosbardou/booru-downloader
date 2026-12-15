@@ -1,5 +1,7 @@
 """Independent library and activity reads; no worker startup side effects."""
 from collections import Counter
+from threading import Lock, Thread
+from time import monotonic, time
 
 from flask import jsonify, request
 from adapters import BooruSource, ADAPTERS
@@ -11,8 +13,58 @@ import bulk_downloads
 JOB_KINDS = ('download', 'crawl')
 ACTIVITY_PAGE_SIZE = 40
 RECENT_JOB_LIMIT = 20
+ACTIVITY_REFRESH_SECONDS = 10
 JOB_COLUMNS = """j.id,j.kind,j.search_id,j.status,j.progress,j.total,j.message,j.cancel,s.source_id,
     CASE WHEN j.kind='download' THEN (SELECT remote_id FROM posts WHERE id=j.download_post_id) END AS post_id"""
+
+
+def activity_counts(db):
+    totals = Counter()
+    by_kind = {kind: {} for kind in JOB_KINDS}
+    scope = ('searches s STRAIGHT_JOIN jobs j FORCE INDEX (jobs_search_queue)'
+             if getattr(db, 'is_mysql', False) else 'searches s JOIN jobs j')
+    for row in db.execute(f"""SELECT j.kind,j.status,COUNT(*) AS count
+        FROM {scope} ON j.search_id=s.id
+        WHERE s.deleted_at IS NULL AND j.status!='cleared' GROUP BY j.kind,j.status"""):
+        totals[row['status']] += row['count']
+        by_kind[row['kind']][row['status']] = row['count']
+    return dict(activity=dict(totals), activity_by_kind=by_kind)
+
+
+class ActivitySnapshot:
+    """Share exact counts across readers and retain the last successful count."""
+
+    def __init__(self, database, logger):
+        self.database = database
+        self.logger = logger
+        self.lock = Lock()
+        self.value = None
+        self.refreshing = False
+        self.failed = False
+        self.refresh_after = 0
+
+    def read(self):
+        with self.lock:
+            if not self.refreshing and monotonic() >= self.refresh_after:
+                self.refreshing = True
+                Thread(target=self.refresh, name='activity-counts', daemon=True).start()
+            return self.value, self.failed
+
+    def refresh(self):
+        result = None
+        try:
+            with self.database() as db:
+                result = activity_counts(db)
+            result['activity_counted_at'] = time()
+        except Exception:
+            self.logger.exception('Could not refresh Activity totals')
+        finally:
+            with self.lock:
+                self.failed = result is None
+                if result is not None:
+                    self.value = result
+                self.refresh_after = monotonic() + ACTIVITY_REFRESH_SECONDS
+                self.refreshing = False
 
 
 def saved_source_attribution(db, record_ids):
@@ -99,6 +151,7 @@ def failure_source_attribution(db, source_ids):
 
 def register_state_routes(app, *, database, source_client, search_display_name,
                           read_setting, root, progress_guard, transfer_progress):
+    snapshot = ActivitySnapshot(database, app.logger)
     @app.get('/api/saved-posts/source-attribution')
     def saved_post_attribution():
         record_ids = attribution_request_ids('record_id', 'local post record IDs')
@@ -144,9 +197,10 @@ def register_state_routes(app, *, database, source_client, search_display_name,
             offset = (page - 1) * ACTIVITY_PAGE_SIZE
             running_limit = min(ACTIVITY_PAGE_SIZE, max(0, running - offset))
             # MySQL otherwise sorts the largest download queues before applying LIMIT.
-            job_scope = ('jobs j FORCE INDEX (jobs_status) STRAIGHT_JOIN searches s'
-                         if kind == 'download' and getattr(db, 'is_mysql', False)
-                         else 'jobs j JOIN searches s')
+            mysql = getattr(db, 'is_mysql', False)
+            index = 'jobs_status' if kind == 'download' else 'jobs_claim'
+            job_scope = (f'jobs j FORCE INDEX ({index}) STRAIGHT_JOIN searches s'
+                         if mysql else 'jobs j JOIN searches s')
             for status, limit, skip in (
                 ('running', running_limit, offset),
                 ('queued', min(ACTIVITY_PAGE_SIZE - running_limit, queued), max(0, offset - running)),
@@ -157,23 +211,19 @@ def register_state_routes(app, *, database, source_client, search_display_name,
                         WHERE j.status=? AND j.kind=? AND s.deleted_at IS NULL
                         ORDER BY j.id DESC LIMIT ? OFFSET ?""", (status, kind, limit, skip)))
             if sum(counts[kind].values()) > total:
-                jobs.extend(db.execute(f"""SELECT {JOB_COLUMNS}
-                    FROM jobs j JOIN searches s ON s.id=j.search_id
-                    WHERE j.kind=? AND j.status NOT IN ('queued','running','cleared') AND s.deleted_at IS NULL
-                    ORDER BY j.id DESC LIMIT ?""", (kind, RECENT_JOB_LIMIT)))
+                # Read a small head per terminal status. Walking newest IDs
+                # across every status can cross the entire download backlog.
+                recent = []
+                for status in counts[kind].keys() - {'queued', 'running'}:
+                    recent.extend(db.execute(f"""SELECT {JOB_COLUMNS}
+                        FROM {job_scope} ON s.id=j.search_id
+                        WHERE j.kind=? AND j.status=? AND s.deleted_at IS NULL
+                        ORDER BY j.id DESC LIMIT ?""", (kind, status, RECENT_JOB_LIMIT)))
+                jobs.extend(sorted(recent, key=lambda row: row['id'], reverse=True)[:RECENT_JOB_LIMIT])
         return jobs, queues
 
-    def load_activity(db, clients, *, paged=False):
-        activity = Counter()
-        by_kind = {kind: {} for kind in JOB_KINDS}
-        job_scope = ('searches s STRAIGHT_JOIN jobs j FORCE INDEX (jobs_search_queue)'
-                     if getattr(db, 'is_mysql', False) else 'searches s JOIN jobs j')
-        for row in db.execute(f"""SELECT j.kind,j.status,COUNT(*) AS count
-          FROM {job_scope} ON j.search_id=s.id
-          WHERE s.deleted_at IS NULL AND j.status!='cleared' GROUP BY j.kind,j.status"""):
-            activity[row['status']] += row['count']
-            by_kind[row['kind']][row['status']] = row['count']
-        rows, queues = activity_pages(db, by_kind) if paged else (legacy_jobs(db), None)
+    def activity_records(db, clients, counts=None):
+        rows, queues = activity_pages(db, counts) if counts is not None else (legacy_jobs(db), None)
         jobs = [dict(row) for row in rows]
         with progress_guard:
             for job in jobs:
@@ -183,12 +233,17 @@ def register_state_routes(app, *, database, source_client, search_display_name,
             client = clients[job['source_id']]
             job['site_name'] = client.name
             job['post_url'] = client.post_url(job['post_id']) if job['post_id'] else None
+        return dict(jobs=jobs, activity_pages=queues) if queues is not None else dict(jobs=jobs)
+
+    def load_activity(db, clients, *, paged=False):
+        summary = activity_counts(db)
+        payload = activity_records(db, clients, summary['activity_by_kind'] if paged else None)
         revision = list(db.execute("SELECT (SELECT count(*) FROM file_locations WHERE status='present'), (SELECT max(downloaded_at) FROM file_locations WHERE status='present'), count(*), sum(CASE WHEN kind='download' AND status IN ('queued','running') THEN 1 ELSE 0 END) FROM jobs").fetchone())
-        payload = dict(jobs=jobs, activity=dict(activity), download_revision=revision)
+        payload.update(activity=summary['activity'], download_revision=revision)
         if getattr(db, 'is_mysql', False):
             payload['bulk_downloads'] = bulk_downloads.activity(db)
         if paged:
-            payload.update(activity_by_kind=by_kind, activity_pages=queues)
+            payload['activity_by_kind'] = summary['activity_by_kind']
         return payload
 
 
@@ -293,8 +348,21 @@ def register_state_routes(app, *, database, source_client, search_display_name,
 
     @app.get('/api/activity')
     def activity_state():
+        if request.args.get('records') == '1':
+            summary, _ = snapshot.read()
+            if summary is None:
+                return jsonify(activity_pages=None)
+            with database() as db:
+                return jsonify(activity_records(db, activity_clients(db), summary['activity_by_kind']))
         with database() as db:
             clients = activity_clients(db)
             return jsonify(load_activity(db, clients, paged=request.args.get('paged') == '1'))
+
+    @app.get('/api/activity/summary')
+    def activity_summary():
+        summary, failed = snapshot.read()
+        with database() as db:
+            bulk = bulk_downloads.activity(db) if getattr(db, 'is_mysql', False) else []
+        return jsonify(**(summary or {}), activity_counts_failed=failed, bulk_downloads=bulk)
 
 
