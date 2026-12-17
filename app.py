@@ -875,6 +875,26 @@ def cancel_bulk_download(request_id):
     return jsonify(cancelled=cancelled)
 
 
+@app.post('/api/bulk-downloads/<int:request_id>/dismiss')
+def dismiss_bulk_download(request_id):
+    with database() as db:
+        dismissed = bulk_downloads.dismiss_history(db, request_id=request_id)
+    return jsonify(dismissed=dismissed)
+
+
+@app.post('/api/bulk-downloads/clear-history')
+def clear_bulk_download_history():
+    with database() as db:
+        through = db.raw_execute('SELECT COALESCE(MAX(id),0) FROM bulk_download_requests').fetchone()[0]
+    dismissed = 0
+    while True:
+        with database() as db:
+            count = bulk_downloads.dismiss_history(db, through=through)
+        dismissed += count
+        if count < bulk_downloads.BATCH:
+            return jsonify(dismissed=dismissed)
+
+
 @app.post('/api/jobs/<int:jid>/stop')
 def stop(jid):
     with database() as db:

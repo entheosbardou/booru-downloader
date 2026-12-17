@@ -22,6 +22,7 @@ const activityKinds = ['download', 'crawl'];
 const activityPage = {download: 1, crawl: 1};
 const queueActionButtons = ['clear-queue', 'stop-downloads', 'restart-stopped', 'clear-errors', 'clear-completed', 'retry-failed'];
 let queueActionRunning = false;
+let dismissingBulkHistory = false;
 
 function renderActivityTotals() {
     const counts = state.activity || {};
@@ -41,6 +42,27 @@ function renderActivityTotals() {
     }
 }
 
+async function dismissBulkHistory(path, button) {
+    if (dismissingBulkHistory) return;
+    dismissingBulkHistory = true;
+    button.disabled = true;
+    $('clear-bulk-history').disabled = true;
+    try {
+        const {dismissed} = await api(path, {});
+        toast(dismissed === 1 ? '1 bulk request dismissed.' : `${dismissed.toLocaleString()} bulk requests dismissed.`);
+        await activitySummaryPending;
+        await refreshActivitySummary();
+    } catch (error) {
+        toast(error.message, true);
+    } finally {
+        dismissingBulkHistory = false;
+        button.disabled = false;
+        renderActivityTotals();
+    }
+}
+
+$('clear-bulk-history').onclick = event => dismissBulkHistory('/bulk-downloads/clear-history', event.currentTarget);
+
 function renderJobs() {
     for (const kind of activityKinds) {
         const paging = state.activity_pages[kind];
@@ -56,6 +78,7 @@ function renderJobs() {
 function renderBulkDownloads(requests) {
     const root = $('bulk-downloads');
     $('bulk-downloads-section').classList.toggle('hidden', !requests.length);
+    $('clear-bulk-history').disabled = dismissingBulkHistory || !requests.some(request => request.status !== 'queueing');
     const signature = JSON.stringify(requests);
     if (root.dataset.signature === signature) return;
     const scroll = root.scrollTop;
@@ -80,6 +103,12 @@ function renderBulkDownloads(requests) {
             cancel.onclick = () => action(() => api(`/bulk-downloads/${request.id}/cancel`, {}),
                 result => result.cancelled ? 'Bulk queueing cancelled. Downloads already queued will continue.' : 'Bulk queueing has already ended.');
             row.append(cancel);
+        } else {
+            const dismiss = el('button', 'Dismiss');
+            dismiss.dataset.requestId = String(request.id);
+            dismiss.ariaLabel = `Dismiss ${request.label || 'bulk request'}`;
+            dismiss.onclick = () => dismissBulkHistory(`/bulk-downloads/${request.id}/dismiss`, dismiss);
+            row.append(dismiss);
         }
         root.append(row);
     }

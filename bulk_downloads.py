@@ -62,6 +62,15 @@ def cancel(db, request_id=None):
     ''' + scope, (request_id,) if request_id is not None else ()).rowcount
 
 
+def dismiss_history(db, *, request_id=None, through=None):
+    scope = ' AND id=%s' if request_id is not None else ' AND id<=%s ORDER BY id LIMIT %s'
+    args = (request_id,) if request_id is not None else (through, BATCH)
+    return db.raw_execute('''
+        UPDATE bulk_download_requests SET dismissed_at=UTC_TIMESTAMP(6)
+        WHERE dismissed_at IS NULL AND status IN ('done','cancelled')
+    ''' + scope, args).rowcount
+
+
 def remove_search(db, search_id):
     """Close checkpoints before the regular purge can cascade-delete them."""
     requests = db.raw_execute('''
@@ -85,7 +94,8 @@ def activity(db):
     rows = db.raw_execute(f'''
         (SELECT {fields} FROM bulk_download_requests WHERE status='queueing' ORDER BY id DESC)
         UNION ALL
-        (SELECT {fields} FROM bulk_download_requests WHERE status IN ('done','cancelled') ORDER BY id DESC LIMIT 10)
+        (SELECT {fields} FROM bulk_download_requests
+         WHERE dismissed_at IS NULL AND status IN ('done','cancelled') ORDER BY id DESC LIMIT 10)
         ORDER BY (status='queueing') DESC,id DESC
     ''').fetchall()
     return [dict(zip(columns, row)) for row in rows]

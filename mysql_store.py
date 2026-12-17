@@ -173,6 +173,8 @@ def startup():
                 raise RuntimeError('Stored download counts must be backfilled before starting this version.')
             if not db.execute("SELECT 1 FROM schema_migrations WHERE version='bulk_downloads_v1'").fetchone():
                 raise RuntimeError('Apply bulk_downloads_migration.sql before starting this version.')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE version='bulk_download_history_v1'").fetchone():
+                raise RuntimeError('Apply bulk_download_history_migration.sql before starting this version.')
             pixel_hash_columns = db.raw_execute("""SELECT COUNT(*) FROM information_schema.COLUMNS
                 WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='post_media'
                   AND COLUMN_NAME IN ('remote_pixel_hash','remote_pixel_hash_algorithm')""").fetchone()[0]

@@ -108,6 +108,37 @@ async function testActivityUsesFullCountsAndSeparatePages(){
  await node('clear-completed').onclick();
  assert.deepEqual(batches,[null,cursor]);
  assert.equal(notices[1],'1007 completed tasks cleared from activity.');
+ await flush();
+ let history=[8,9];
+ Object.assign(rt.context,{clearBulkFixture:async path=>{
+  if(path==='/bulk-downloads/8/dismiss'){
+   history=[9];
+   return {dismissed:1};
+  }
+  if(path==='/bulk-downloads/clear-history'){
+   assert.equal(node('clear-bulk-history').disabled,true);
+   history=[];
+   return {dismissed:1};
+  }
+  assert.equal(path,'/activity/summary');
+  const data=payload(2);
+  data.bulk_downloads.push(...history.map(id=>({...data.bulk_downloads[0],id,status:'cancelled'})));
+  return data;
+ }});
+ rt.run('api=clearBulkFixture');
+ await rt.run('refreshActivitySummary()');
+ assert.equal(node('clear-bulk-history').disabled,false);
+ const bulkList=node('bulk-downloads');
+ assert.equal(bulkList.children[1].children[1].textContent,'Dismiss');
+ await bulkList.children[1].children[1].onclick();
+ assert.deepEqual(history,[9]);
+ assert.equal(bulkList.children.length,2);
+ await node('clear-bulk-history').onclick({currentTarget:node('clear-bulk-history')});
+ assert.deepEqual(history,[]);
+ assert.equal(bulkList.children.length,1);
+ assert.equal(bulkList.children[0].children[1].textContent,'Cancel queueing');
+ assert.equal(node('clear-bulk-history').disabled,true);
+ assert.equal(notices[2],'1 bulk request dismissed.');
 }
 const image=()=>({isConnected:true,src:'',addEventListener(){}});
 const busy=()=>({ok:false,status:503,headers:{get:name=>name==='X-Preview-Busy'?'1':'60'},body:{cancel:async()=>{}}});

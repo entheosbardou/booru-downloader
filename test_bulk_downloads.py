@@ -119,9 +119,24 @@ assert step(app) == 4
     assert call(client, f'/api/bulk-downloads/{req}/cancel', {})['cancelled']
     assert step(app, batch) == 0
     assert progress(app, req)['status'] == 'cancelled'
-    req = call(client, url, {}, 202)['bulk_download_id']
-    assert call(client, '/api/jobs/clear-queue', {})['cancelled_bulk'] == 1
-    assert progress(app, req)['status'] == 'cancelled'
+    pending = [call(client, path, {}, 202)['bulk_download_id'] for path in (url, f'/api/searches/{site}/download')]
+    assert call(client, f'/api/bulk-downloads/{pending[0]}/dismiss', {})['dismissed'] == 0
+    assert call(client, f'/api/bulk-downloads/{req}/dismiss', {})['dismissed'] == 1
+    assert call(client, f'/api/bulk-downloads/{req}/dismiss', {})['dismissed'] == 0
+    with app.database() as db:
+        existing_jobs = db.raw_execute('SELECT id,status,cancel FROM jobs ORDER BY id').fetchall()
+        db.raw_execute('''INSERT INTO bulk_download_requests
+            (collection_id,label,storage_root_id,destination_folder,status)
+            SELECT r.collection_id,r.label,r.storage_root_id,r.destination_folder,'done'
+            FROM bulk_download_requests r CROSS JOIN fixture_numbers n WHERE r.id=%s AND n.n<12''', (req,))
+    with patch.object(app.bulk_downloads, 'BATCH', 3):
+        assert call(client, '/api/bulk-downloads/clear-history', {})['dismissed'] == 13
+    assert call(client, '/api/bulk-downloads/clear-history', {})['dismissed'] == 0
+    with app.database() as db:
+        assert db.raw_execute('SELECT id,status,cancel FROM jobs ORDER BY id').fetchall() == existing_jobs
+        assert {row['id'] for row in app.bulk_downloads.activity(db)} == set(pending)
+    assert call(client, '/api/jobs/clear-queue', {})['cancelled_bulk'] == 2
+    assert all(progress(app, value)['status'] == 'cancelled' for value in pending)
 
     # Rotate among site searches even while none of their downloads finish.
     with patch.object(app.bulk_downloads, 'BATCH', 2):
